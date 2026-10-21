@@ -167,6 +167,29 @@ cp .env.example .env
 > PROD_DB_PASS="myP@ss\$word&123"
 > ```
 
+### Production SSL (Cloud SQL)
+
+| Variable | Description |
+|---|---|
+| `PROD_DB_SSL_MODE` | `VERIFY_CA` (default when certs are set), `REQUIRED`, or `VERIFY_IDENTITY` |
+| `PROD_DB_SSL_CA` | Server CA cert — PEM text or path, e.g. `sync_db_ssl/server-ca.pem` |
+| `PROD_DB_SSL_CERT` | Client cert — PEM text or path, e.g. `sync_db_ssl/client-cert.pem` |
+| `PROD_DB_SSL_KEY` | Client private key — PEM text or path, e.g. `sync_db_ssl/client-key.pem` |
+
+Download the three files from Cloud SQL → *Connections → Security → Client certificates*.
+Either paste each file's contents into `.env` as a double-quoted multi-line value:
+
+```
+PROD_DB_SSL_CA="-----BEGIN CERTIFICATE-----
+MIIDfzCCAmegAwIBAgIB...
+-----END CERTIFICATE-----"
+```
+
+or keep the files in `sync_db_ssl/` (git-ignored) and set the paths (relative to the
+project directory). `sync.sh` writes them into the `mysql_local` container on every run,
+so no container restart is needed. Use `VERIFY_CA` rather than `VERIFY_IDENTITY` when connecting
+by IP — Cloud SQL's server certificate is issued to `project:instance`, not the IP.
+
 ### Local MySQL (Docker)
 
 | Variable | Description |
