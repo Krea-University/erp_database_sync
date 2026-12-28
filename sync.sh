@@ -195,7 +195,7 @@ mkdir -p "$BACKUP_DIR" "$LOG_DIR" "$STATE_DIR"
 # ── Single-instance lock (cron + dashboard can never overlap) ─────────────────
 exec 9>"${STATE_DIR}/sync.lock"
 if ! flock -n 9; then
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Another sync is already running — skipping."
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Another sync or an instance refresh is already running — skipping."
   exit 0
 fi
 

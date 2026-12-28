@@ -117,6 +117,10 @@ erp_database_sync/
 │   └── create_sync_readonly_user.sql  ← read-only production account
 ├── state/                    ← fingerprints + run history (created by sync.sh)
 ├── api.py                    ← web dashboard + REST API
+├── instances.py              ← extra SQL instances, one port each
+├── instances_api.py          ← their API, logins and refresh schedule
+├── web/instances.html        ← the Instances page
+├── tests/                    ← python -m unittest discover -s tests
 ├── start_api.sh              ← install / manage the dashboard service
 ├── requirements.txt          ← Python deps (Flask, waitress) → .venv
 ├── install_prerequisites.sh  ← install all tools
@@ -354,6 +358,57 @@ Open `http://<server-ip>:8080` in a browser and enter your `API_TOKEN` to connec
 curl -X POST http://10.10.3.44:8080/api/cron/disable \
      -H "X-API-Token: ERP@Sync#2026!"
 ```
+
+---
+
+## SQL Instances (several ports on one server)
+
+Replaces running one VM per team. Each instance is a separate MySQL container with its own
+port, data and login, so people can change data without affecting each other.
+
+```
+Production ──sync.sh──▶ mirror (mysql_local :3306) ──clone──▶ finance :3310
+                                                   ├────────▶ hr      :3311
+                                                   └────────▶ ...
+```
+
+Production is still read only once per sync; instances are copied from the mirror on this server.
+
+1. Run at least one sync, then restart the dashboard: `./start_api.sh restart`
+2. Open `http://<server-ip>:8080/instances` and sign in with *Use admin token* (`API_TOKEN`)
+3. **New instance**: pick a name and port. The MySQL password is shown once.
+4. **New user** (optional): give someone a login that manages only the instances you select
+
+| Action | Who | Effect |
+|---|---|---|
+| Disable / Enable | Admin, assigned user | Closes / opens the port. Data is kept and memory is freed. A user cannot enable what an admin disabled |
+| Refresh | Admin, assigned user | **Erases all changes in the instance** and copies the mirror again |
+| Schedule | Admin, assigned user | Manual (default), daily or weekly refresh. Skipped while disabled, or if the server was off for over an hour |
+| Password | Admin, assigned user | New MySQL password for the instance |
+| Create, edit, delete, users | Admin | Delete also removes the data |
+
+Good to know:
+
+- **Disk:** every instance is a full copy, so plan for the mirror's size × (instances + 1).
+- **Memory:** the *Memory* setting is the InnoDB buffer pool; expect roughly 300 MB more per instance.
+- **Logins:** accounts copied from the mirror (including `root` over the network and
+  `MYSQL_USERS_JSON`) are locked in instances. Only the instance's own MySQL user can connect.
+- **Sync and refresh take turns.** A cron sync that starts during a refresh is skipped until its next run,
+  so schedule refreshes a while after a sync, not at the same minute.
+- If a refresh fails after copying has begun, the instance can be empty. Refresh it again.
+- Docker-published ports are reachable even if UFW blocks them. Restrict access on the network firewall.
+- The dashboard is plain HTTP. Put it behind an HTTPS reverse proxy if it is used outside a trusted network.
+
+Moving a VM's changed data into an instance (after creating it; do not refresh it afterwards):
+
+```bash
+mysqldump -h <VM_IP> -u root -p --single-transaction --routines --triggers --databases <db> > vm.sql
+docker exec -i -e MYSQL_PWD=<MYSQL_ROOT_PASSWORD> erp_sql_<name> mysql -uroot < vm.sql
+```
+
+From the shell: `.venv/bin/python instances.py list` and `.venv/bin/python instances.py refresh <name>`.
+State is in `state/instances.json` and `state/users.json` (passwords are stored as hashes);
+logs are in `$LOG_DIR/instance_<name>.log`.
 
 ---
 
