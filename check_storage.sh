@@ -130,7 +130,7 @@ if command -v docker &>/dev/null; then
   row "Dangling images:"      "$dangling_images"
   row "Stopped containers:"   "$stopped_containers"
   if [[ "$dangling_images" -gt 0 || "$stopped_containers" -gt 0 ]]; then
-    warn "Run: docker image prune -f   (check stopped containers before 'docker container prune' — it would delete a stopped mysql_local)"
+    warn "Run: docker image prune -f   (check stopped containers before 'docker container prune' — it would delete a stopped mysql_local and disabled SQL instances)"
   else
     ok "Nothing to prune"
   fi

@@ -142,7 +142,7 @@ def list_instances():
         if who["admin"] or name in who["instances"]:
             out.append({"name": name, "label": i["label"], "port": i["port"], "db_user": i["db_user"],
                         "memory": i["memory"], "schedule": i["schedule"], "disabled_by": i["disabled_by"],
-                        "last_refresh": i["last_refresh"], "job": core.job(name),
+                        "last_refresh": i["last_refresh"], "ready": core.ready(i), "job": core.job(name),
                         "state": "unknown" if docker_error else states.get(name, "missing")})
     res = {"user": who["name"], "admin": who["admin"], "instances": out, "docker_error": docker_error}
     if who["admin"]:
@@ -194,13 +194,16 @@ def delete_instance(name):
     return jsonify({"status": "deleted"})
 
 
-@bp.post("/api/instances/<name>/<any(enable, disable, refresh, password):action>")
+@bp.post("/api/instances/<name>/<any(enable, disable, refresh, cancel, password):action>")
 @signed_in
 def instance_action(name, action):
     log.info("instance %s: %s by %s", name, action, g.who["name"])
     if action == "refresh":
         core.start_refresh(name, g.who["name"])
         return jsonify({"status": "refreshing"})
+    if action == "cancel":
+        core.cancel_refresh(name)
+        return jsonify({"status": "cancelling"})
     if action == "password":
         password = core.set_password(name, body().get("password") or "")
         return jsonify({"status": "changed", "db_password": password})

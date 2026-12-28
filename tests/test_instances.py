@@ -3,6 +3,7 @@
 Run:  python -m unittest discover -s tests
 """
 import datetime
+import json
 import os
 import pathlib
 import sys
@@ -32,6 +33,7 @@ class Base(unittest.TestCase):
                 (core, "env_value", lambda k, d="": env.get(k, d)),
                 (core, "states", lambda: {"alpha": "running", "beta": "running"}),
                 (core, "docker", mock.Mock(return_value=(1, ""))),
+                (core, "host_memory_mb", lambda: 8192),
                 (core, "port_open", lambda p: True)):
             p = mock.patch.object(target, name, value)
             p.start()
@@ -118,7 +120,7 @@ class Validation(Base):
         with mock.patch.object(core, "start_refresh"):
             for bad in ({"name": "../x"}, {"name": "A"}, {"name": "ok\n"}, {"name": None}, {"port": 80}, {"port": "3312"},
                         {"port": 3310}, {"port": 3306}, {"port": 8080}, {"db_user": "root"}, {"db_user": "a'b"},
-                        {"db_password": "short"}, {"memory": "lots"}, {"memory": "1M"}, {"schedule": {"type": "daily", "time": "25:00"}},
+                        {"db_password": "short"}, {"memory": "lots"}, {"memory": "1M"}, {"memory": "512G"}, {"schedule": {"type": "daily", "time": "25:00"}},
                         {"schedule": {"type": "weekly", "time": "02:00", "day": 9}}):
                 r = self.http.post("/api/instances", headers=ADMIN, json={**good, **bad})
                 self.assertIn(r.status_code, (400, 409), bad)
@@ -165,6 +167,97 @@ class Jobs(Base):
     def test_crashed_refresh_is_reported_as_failed(self):
         core.write_json(core.JOBS_DIR / "alpha.json", {"status": "running", "updated": time.time() - 60})
         self.assertEqual(core.job("alpha")["status"], "failed")
+
+    def refresh(self, **changes):
+        core.update("alpha", **changes)
+        with mock.patch.object(core, "_refresh") as run:
+            core.refresh("alpha", changes.pop("trigger", "admin"))
+        return run.called, core.job("alpha")
+
+    def test_worker_never_opens_a_disabled_instance(self):
+        ran, job = self.refresh(disabled_by="admin")
+        self.assertFalse(ran)
+        self.assertEqual(job["status"], "cancelled")
+
+    def test_waiting_refresh_can_be_cancelled(self):
+        with mock.patch.object(core.subprocess, "Popen"):
+            core.start_refresh("alpha", "asha")
+        self.assertEqual(self.http.post("/api/instances/alpha/cancel", headers=self.user()).status_code, 200)
+        self.assertFalse(self.refresh()[0])
+        with mock.patch.object(core.subprocess, "Popen"):       # an old cancel must not stop a new refresh
+            core.start_refresh("alpha", "asha")
+        self.assertTrue(self.refresh()[0])
+
+    def test_started_refresh_cannot_be_cancelled(self):
+        core.write_json(core.JOBS_DIR / "alpha.json", {"status": "running", "phase": "copying", "updated": time.time()})
+        self.assertEqual(self.http.post("/api/instances/alpha/cancel", headers=ADMIN).status_code, 409)
+
+    def scheduled(self, minutes_late, **changes):
+        due = datetime.datetime.now().replace(second=0, microsecond=0) - datetime.timedelta(minutes=1)
+        core.update("alpha", schedule={"type": "daily", "time": due.strftime("%H:%M")}, **changes)
+        real = time.time
+        with mock.patch.object(core, "_refresh") as run, \
+                mock.patch.object(core.time, "time", side_effect=[real()] + [real() + minutes_late * 60] * 50):
+            core.refresh("alpha", core.SCHEDULED)
+        return run.called
+
+    def test_scheduled_refresh_is_rechecked_after_waiting(self):
+        self.assertTrue(self.scheduled(0))
+        self.assertFalse(self.scheduled(120))
+        self.assertFalse(self.scheduled(0, schedule_set=time.time() + 5))
+
+
+class Mirror(Base):
+    def history(self, *runs):
+        base = {"status": "success", "tables_total": 5, "tables_failed": 0, "tables_dropped": 0}
+        core.STATE_DIR.joinpath("history.jsonl").write_text("".join(json.dumps({**base, **r}) + "\n" for r in runs))
+        return core.mirror_problem()
+
+    def test_only_a_complete_mirror_is_copied(self):
+        self.assertIsNone(core.mirror_problem())
+        self.assertIsNone(self.history({}))
+        self.assertIsNone(self.history({"status": "cancelled"}, {}))
+        self.assertIsNone(self.history({"status": "partial"}))              # only views or routines failed
+        self.assertIsNone(self.history({}, {"status": "failed", "tables_total": 0}))    # never reached the mirror
+        self.assertTrue(self.history({}, {"status": "cancelled"}))
+        self.assertTrue(self.history({}, {"status": "partial", "tables_failed": 1}))
+        self.assertTrue(self.history({"status": "cancelled"}, {"status": "failed", "tables_total": 0}))
+        self.history({})
+        core.STATE_DIR.joinpath("current.json").write_text("{}")
+        self.assertTrue(core.mirror_problem())
+
+
+class Containers(Base):
+    def setUp(self):
+        super().setUp()
+        for name, value in (("build_container", mock.Mock()), ("wait_ready", mock.Mock()),
+                            ("usable_image", lambda i: "img")):
+            p = mock.patch.object(core, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_enable_rebuilds_a_lost_container_around_its_data(self):
+        with mock.patch.object(core, "states", lambda: {}):
+            core.set_enabled("alpha", True, True)
+        core.build_container.assert_called_once()
+
+    def test_incomplete_data_is_never_opened(self):
+        core.update("alpha", ready=False)
+        with self.assertRaises(core.InstanceError):
+            core.set_enabled("alpha", True, True)
+        core.build_container.assert_not_called()
+
+    def test_edit_restores_old_settings_when_mysql_does_not_start(self):
+        core.wait_ready.side_effect = core.InstanceError("no")
+        with self.assertRaises(core.InstanceError):
+            core.edit("alpha", memory="4G")
+        self.assertEqual(core.get("alpha")["memory"], "512M")
+        self.assertEqual(core.build_container.call_args.args[1]["memory"], "512M")
+
+    def test_editing_a_disabled_instance_does_not_start_it(self):
+        core.update("alpha", disabled_by="admin")
+        core.edit("alpha", memory="1G")
+        self.assertIs(core.build_container.call_args.kwargs["start"], False)
 
 
 if __name__ == "__main__":

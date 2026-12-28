@@ -186,13 +186,14 @@ function sched(s) {
 function status(i) {
   if (busy(i)) return `<div class="st busy">Refreshing</div><div class="sub">${x(i.job.phase)}${i.job.percent != null ? ` (${i.job.percent}%)` : ''}</div>
     <progress max="100" aria-label="Refresh progress" ${i.job.percent != null ? `value="${i.job.percent}"` : ''}></progress>`;
-  const s = i.state === 'running' ? ['on', 'Enabled'] : i.disabled_by ? ['off', i.disabled_by === 'admin' ? 'Disabled by administrator' : 'Disabled']
-    : i.state === 'unknown' ? ['off', 'Status unknown'] : ['bad', i.state === 'missing' ? 'Not created' : 'Stopped'];
-  const failed = i.job && i.job.status === 'failed' ? `<div class="err">Last refresh failed: ${x(i.job.error)}</div>` : '';
+  const s = i.state === 'running' ? ['on', 'Enabled'] : i.state === 'restarting' ? ['bad', 'Failing to start'] : i.disabled_by ? ['off', i.disabled_by === 'admin' ? 'Disabled by administrator' : 'Disabled']
+    : i.state === 'unknown' ? ['off', 'Status unknown'] : ['bad', i.ready ? 'Stopped' : 'No complete data'];
+  const failed = i.job && i.job.status === 'failed' ? `<div class="err">Last refresh failed: ${x(i.job.error)}</div>`
+    : i.job && i.job.status === 'cancelled' ? `<div class="sub">Last refresh did not run: ${x(i.job.error)}</div>` : '';
   return `<div class="st ${s[0]}">${s[1]}</div><div class="sub">Data from ${x(when(i.last_refresh))}</div>${failed}`;
 }
 function card(i) {
-  const b = busy(i) ? 'disabled' : '', on = i.state === 'running';
+  const b = busy(i) ? 'disabled' : '', on = i.state === 'running' || i.state === 'restarting';
   const held = i.disabled_by === 'admin' && !data.admin;
   const act = (a, t, c = '', dis = '') => `<button data-act="${a}" data-name="${x(i.name)}" class="${c}" ${dis}>${t}</button>`;
   return `<article class="inst">
@@ -200,10 +201,10 @@ function card(i) {
     <div><div class="mono">${x(location.hostname)}:${i.port}</div><div class="sub">MySQL user <span class="mono">${x(i.db_user)}</span></div></div>
     <div>${status(i)}<div class="sub">${x(sched(i.schedule))}</div></div>
     <div class="acts">
-      ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', 'go', b || (held ? 'disabled title="Disabled by an administrator"' : ''))}
-      ${act('refresh', 'Refresh', '', b || (i.disabled_by ? 'disabled title="Enable it first"' : ''))}
+      ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', 'go', b || (held ? 'disabled title="Disabled by an administrator"' : !i.ready && !i.disabled_by ? 'disabled title="Refresh it first"' : ''))}
+      ${busy(i) && i.job.can_cancel ? act('cancel', 'Cancel refresh') : act('refresh', 'Refresh', '', b || (i.disabled_by ? 'disabled title="Enable it first"' : ''))}
       ${act('schedule', 'Schedule')}
-      ${act('password', 'Password', '', b || (on ? '' : 'disabled title="Enable it first"'))}
+      ${act('password', 'Password', '', b || (i.state === 'running' ? '' : 'disabled title="Enable it first"'))}
       ${data.admin ? act('edit', 'Edit', '', b) + act('delete', 'Delete', 'dan', b) : ''}
     </div></article>`;
 }
@@ -272,6 +273,7 @@ const acts = {
     dialog(`Refresh ${i.name}?`, `<p><strong>This erases every change made in ${x(i.name)}</strong> and replaces it with the latest copy of production from the mirror.</p>
       <p>The instance is unavailable while it runs.</p>`, 'Erase and refresh', async () => { await api('POST', `/api/instances/${i.name}/refresh`); }, 'dan');
   },
+  async cancel(i) { await api('POST', `/api/instances/${i.name}/cancel`); note('Refresh cancelled'); load(); },
   schedule(i) {
     dialog(`Schedule for ${i.name}`, schedFields(i.schedule), 'Save', async f => { await api('PATCH', `/api/instances/${i.name}`, { schedule: readSched(f) }); note('Schedule saved'); });
     wireSched(i.schedule);

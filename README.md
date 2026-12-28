@@ -382,8 +382,8 @@ Production is still read only once per sync; instances are copied from the mirro
 | Action | Who | Effect |
 |---|---|---|
 | Disable / Enable | Admin, assigned user | Closes / opens the port. Data is kept and memory is freed. A user cannot enable what an admin disabled |
-| Refresh | Admin, assigned user | **Erases all changes in the instance** and copies the mirror again |
-| Schedule | Admin, assigned user | Manual (default), daily or weekly refresh. Skipped while disabled, or if the server was off for over an hour |
+| Refresh | Admin, assigned user | **Erases all changes in the instance** and copies the mirror again. Can be cancelled while it waits for a sync |
+| Schedule | Admin, assigned user | Manual (default), daily or weekly refresh. Skipped while disabled, or if it cannot start within an hour (server off, mirror busy) |
 | Password | Admin, assigned user | New MySQL password for the instance |
 | Create, edit, delete, users | Admin | Delete also removes the data |
 
@@ -395,9 +395,14 @@ Good to know:
   `MYSQL_USERS_JSON`) are locked in instances. Only the instance's own MySQL user can connect.
 - **Sync and refresh take turns.** A cron sync that starts during a refresh is skipped until its next run,
   so schedule refreshes a while after a sync, not at the same minute.
-- If a refresh fails after copying has begun, the instance can be empty. Refresh it again.
+- The port is closed while a refresh runs. If it fails after copying has begun, the port stays closed
+  until a refresh succeeds.
+- A refresh is refused if the last sync was stopped, failed, or had failed tables, because the mirror may
+  be incomplete. Run a successful sync first, or exclude a table that always fails (`SYNC_EXCLUDE_TABLES`).
 - Docker-published ports are reachable even if UFW blocks them. Restrict access on the network firewall.
-- The dashboard is plain HTTP. Put it behind an HTTPS reverse proxy if it is used outside a trusted network.
+- The dashboard is plain HTTP. Put it behind an HTTPS reverse proxy if it is used outside a trusted network,
+  and set `TRUSTED_PROXY` in `.env` to the proxy's address (e.g. `127.0.0.1`) so failed sign-ins are counted
+  per person, not for everyone together. The proxy must set `X-Forwarded-For`.
 
 Moving a VM's changed data into an instance (after creating it; do not refresh it afterwards):
 

@@ -10,7 +10,7 @@ A refresh REPLACES everything in the instance, including its users' changes.
 
 Usage:
   python3 instances.py list
-  python3 instances.py refresh <name>     # also (re)creates a missing container
+  python3 instances.py refresh <name>
 """
 import contextlib
 import datetime
@@ -39,6 +39,9 @@ MIRROR     = "mysql_local"
 NETWORK    = "erp_instances"
 LABEL      = "erp.instance"
 CLONE_USER = "erp_clone_tmp"
+SCHEDULED  = "@schedule"        # job trigger; '@' cannot start a username
+STALLED_AFTER = 900             # give up on a copy that has not moved for 15 minutes
+LOAD_TIMEOUT  = 2 * 3600        # per batch of non-InnoDB tables
 
 NAME_RE    = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 DB_USER_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
@@ -160,7 +163,13 @@ def docker(*args, timeout=60, check=True, data=None):
 
 
 def container(name):
+    """The instance as users see it, with its port."""
     return f"erp_sql_{name}"
+
+
+def staging(name):
+    """Refreshes run in this one. It has no port, so copied logins are never reachable."""
+    return f"erp_sql_{name}_work"
 
 
 def volume(name):
@@ -208,13 +217,17 @@ def wait_ready(cont, seconds=180):
     # TCP, not socket: the image's first-start temporary server is socket only
     end = time.time() + seconds
     while time.time() < end:
-        r = subprocess.run(["docker", "exec", "-e", "MYSQL_PWD", cont, "mysql", "-h127.0.0.1",
-                            "--protocol=tcp", "-uroot", "-e", "SELECT 1"],
-                           capture_output=True, env=root_env())
-        # Any answer from the server will do: "access denied" and "account is locked"
-        # (normal here after the first refresh) prove that it is up. 2xxx = not reachable.
-        if r.returncode == 0 or re.search(rb"ERROR [13]\d{3} ", r.stderr):
-            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            r = subprocess.run(["docker", "exec", "-e", "MYSQL_PWD", cont, "mysql", "-h127.0.0.1",
+                                "--protocol=tcp", "-uroot", "-e", "SELECT 1"],
+                               capture_output=True, env=root_env(), timeout=30)
+            # Any answer from the server will do: "access denied" and "account is locked"
+            # (normal here after the first refresh) prove that it is up. 2xxx = not reachable.
+            if r.returncode == 0 or re.search(rb"ERROR [13]\d{3} ", r.stderr):
+                return
+        state, restarts = docker("inspect", "-f", "{{.State.Status}}|{{.RestartCount}}", cont).split("|")
+        if state == "exited" or int(restarts) >= 2:
+            raise InstanceError(f"MySQL cannot start in {cont} — see: docker logs {cont}", 500)
         time.sleep(2)
     raise InstanceError(f"{cont} did not become ready within {seconds}s — see: docker logs {cont}", 504)
 
@@ -284,11 +297,18 @@ def check_password(password):
     return password
 
 
+def host_memory_mb():
+    return int(docker("info", "-f", "{{.MemTotal}}")) // 1024**2
+
+
 def check_memory(value):
     if not isinstance(value, str) or not MEMORY_RE.fullmatch(value):
         raise InstanceError("Memory must look like 512M or 2G")
-    if int(value[:-1]) * (1024 if value[-1] == "G" else 1) < 128:
+    mb = int(value[:-1]) * (1024 if value[-1] == "G" else 1)
+    if mb < 128:
         raise InstanceError("Memory must be at least 128M")
+    if mb > host_memory_mb():
+        raise InstanceError(f"This server has only {host_memory_mb()}M of memory")
     return value
 
 
@@ -329,16 +349,23 @@ def create(name, port, label="", db_user="", db_password="", memory="512M", sche
         reg[name] = {"port": port, "label": label.strip()[:80], "db_user": db_user,
                      "db_hash": password_hash(password), "memory": memory, "schedule": schedule,
                      "schedule_set": time.time(), "disabled_by": None,
-                     "created": time.time(), "last_refresh": None}
+                     "created": time.time(), "last_refresh": None, "ready": False}
     start_refresh(name, "create")
     return password
 
 
 # ── Containers ────────────────────────────────────────────────────────────────
+def ready(inst):
+    """Whether the volume holds a complete copy whose copied logins are locked."""
+    return inst.get("ready", bool(inst["last_refresh"]))
+
+
 def states():
-    """name → docker state, for our containers only."""
-    out = docker("ps", "-a", "--filter", f"label={LABEL}", "--format", '{{.Label "%s"}}|{{.State}}' % LABEL)
-    return dict(l.split("|", 1) for l in out.splitlines() if "|" in l)
+    """name → docker state of the instances' public containers."""
+    out = docker("ps", "-a", "--filter", f"label={LABEL}",
+                 "--format", '{{.Label "%s"}}|{{.State}}|{{.Names}}' % LABEL)
+    rows = [l.split("|") for l in out.splitlines()]
+    return {r[0]: r[1] for r in rows if len(r) == 3 and r[2] == container(r[0])}
 
 
 def is_running(name):
@@ -362,26 +389,30 @@ def _config_tar():
     return buf.getvalue()
 
 
-def remove_container(name):
-    """Remove our container (never the volume). Refuses anything we did not create."""
-    code, label = docker("inspect", "-f", '{{index .Config.Labels "%s"}}' % LABEL, container(name), check=False)
-    if code != 0:
-        return
-    if label != name:
-        raise InstanceError(f"Container {container(name)} exists but does not belong to this app", 409)
-    docker("stop", "-t", "60", container(name), timeout=90)
-    docker("rm", container(name))
+def remove_containers(name):
+    """Remove our containers (never the volume). Refuses anything we did not create."""
+    for cont in (container(name), staging(name), f"{container(name)}_build"):
+        code, label = docker("inspect", "-f", '{{index .Config.Labels "%s"}}' % LABEL, cont, check=False)
+        if code != 0:
+            continue
+        if label != name:
+            raise InstanceError(f"Container {cont} exists but does not belong to this app", 409)
+        docker("stop", "-t", "60", cont, timeout=90)
+        docker("rm", cont)
 
 
-def build_container(name, inst, image):
+def build_container(name, inst, image, start=True, public=True):
+    """Put a fresh container around the instance's volume, replacing any it has."""
     if docker("network", "inspect", NETWORK, check=False)[0] != 0:
         docker("network", "create", NETWORK)
-    remove_container(name)
+    remove_containers(name)
+    target, build = container(name) if public else staging(name), f"{container(name)}_build"
+    access = (["--restart", "unless-stopped", "-p", f"0.0.0.0:{inst['port']}:3306"] if public
+              else ["--restart", "no"])
     try:
         subprocess.run(
-            ["docker", "create", "--name", container(name), "--label", f"{LABEL}={name}",
-             "--network", NETWORK, "--restart", "unless-stopped",
-             "-p", f"0.0.0.0:{inst['port']}:3306", "-v", f"{volume(name)}:/var/lib/mysql",
+            ["docker", "create", "--name", build, "--label", f"{LABEL}={name}", "--network", NETWORK, *access,
+             "-v", f"{volume(name)}:/var/lib/mysql",
              "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=localhost",
              "-e", "MYSQL_INITDB_SKIP_TZINFO=1", "-e", "TZ=Asia/Kolkata", image,
              f"--innodb-buffer-pool-size={inst['memory']}",
@@ -390,18 +421,31 @@ def build_container(name, inst, image):
              "--loose-innodb-redo-log-capacity=512M", "--partial-revokes=ON"],
             check=True, capture_output=True, timeout=120,
             env={**os.environ, "MYSQL_ROOT_PASSWORD": root_env()["MYSQL_PWD"]})
+        docker("cp", "-", f"{build}:/etc/mysql/conf.d/", data=_config_tar())
+        # It gets its real name only when complete, so a half-built one is never used
+        docker("rename", build, target)
     except subprocess.CalledProcessError as e:
         raise InstanceError(f"Could not create the container: {e.stderr.decode('utf-8', 'replace').strip()}", 500)
-    docker("cp", "-", f"{container(name)}:/etc/mysql/conf.d/", data=_config_tar())
-    docker("start", container(name))
+    except subprocess.TimeoutExpired:
+        raise InstanceError("Docker did not create the container in time", 504)
+    if start:
+        docker("start", target)
 
 
-def apply_account(name, inst):
+def usable_image(inst):
+    """The image the data was last used with, or the mirror's if that one is gone."""
+    image = inst.get("image")
+    if image and docker("image", "inspect", image, check=False)[0] == 0:
+        return image
+    return mirror_image()
+
+
+def apply_account(cont, inst):
     """Lock every login copied from the mirror, then create the instance's own user.
 
     Locked rather than dropped: views and routines still need their definer accounts.
     """
-    cont, user = container(name), inst["db_user"]
+    user = inst["db_user"]
     out = [f"DROP USER IF EXISTS '{CLONE_USER}'@'%';", f"DROP USER IF EXISTS {q(user)}@'%';"]
     for u, h in sql(cont, "SELECT user, host FROM mysql.user;"):
         if u.startswith("mysql.") or (u, h) in (("root", "localhost"), (user, "%"), (CLONE_USER, "%")):
@@ -414,8 +458,8 @@ def apply_account(name, inst):
 
 
 def set_enabled(name, enabled, by_admin):
-    inst = get(name)
     with operation(name):
+        inst = get(name)
         exists = name in states()
         if not enabled:
             if exists:
@@ -426,8 +470,13 @@ def set_enabled(name, enabled, by_admin):
             return
         if inst["disabled_by"] == "admin" and not by_admin:
             raise InstanceError("An administrator disabled this instance", 403)
+        if not ready(inst):
+            update(name, disabled_by=None)
+            raise InstanceError("This instance has no complete data. Refresh it to open its port.", 409)
         if exists:
             docker("start", container(name))
+        else:                   # e.g. removed by "docker container prune"; the data is in the volume
+            build_container(name, inst, usable_image(inst))
         update(name, disabled_by=None)
 
 
@@ -458,21 +507,18 @@ def edit(name, label=None, port=None, memory=None):
                 inst["port"] = port
             if memory is not None:
                 inst["memory"] = check_memory(memory)
-        if (inst["port"], inst["memory"]) == (old["port"], old["memory"]):
-            return
-        code, image = docker("inspect", "-f", "{{.Image}}", container(name), check=False)
-        if code != 0:
-            return                       # nothing built yet; the next refresh uses the new values
-        was_running = is_running(name)
+        if (inst["port"], inst["memory"]) == (old["port"], old["memory"]) or not ready(inst):
+            return                       # not ready: the next refresh uses the new values
+        start = not inst["disabled_by"]
+        image = usable_image(inst)
         try:
-            build_container(name, inst, image)
-        except InstanceError:
+            build_container(name, inst, image, start=start)
+            if start:
+                wait_ready(container(name))
+        except Exception as e:
             update(name, port=old["port"], memory=old["memory"])
-            build_container(name, old, image)
-            raise
-        finally:
-            if not was_running:
-                docker("stop", "-t", "60", container(name), timeout=90)
+            build_container(name, old, image, start=start)
+            raise InstanceError(f"The old settings were restored. {e}", getattr(e, "code", 500))
 
 
 def set_schedule(name, schedule):
@@ -483,7 +529,7 @@ def set_schedule(name, schedule):
 def delete(name):
     get(name)
     with operation(name):
-        remove_container(name)
+        remove_containers(name)
         if docker("volume", "inspect", volume(name), check=False)[0] == 0:
             docker("volume", "rm", volume(name))
         with edit_json(REGISTRY, {}) as reg:
@@ -520,13 +566,30 @@ def operation(name):
         yield
 
 
+def cancel_flag(name):
+    return JOBS_DIR / f"{name}.cancel"
+
+
+def cancel_refresh(name):
+    """Stop a refresh that is still waiting. Once it has begun, the data is being replaced."""
+    get(name)
+    # Same lock as the worker's step from waiting to working, so the answer is always true
+    with file_lock(f"{cancel_flag(name)}.lock"):
+        j = job(name)
+        if not j or j["status"] != "running":
+            raise InstanceError("No refresh is waiting", 409)
+        if not j.get("can_cancel"):
+            raise InstanceError("The refresh has already started and cannot be cancelled", 409)
+        cancel_flag(name).touch()
+
+
 def start_refresh(name, trigger):
-    inst = get(name)
     with operation(name):
-        if inst["disabled_by"]:
+        if get(name)["disabled_by"]:
             raise InstanceError("Enable the instance first", 409)
+        cancel_flag(name).unlink(missing_ok=True)
         write_json(JOBS_DIR / f"{name}.json", {
-            "status": "running", "phase": "starting", "trigger": trigger,
+            "status": "running", "phase": "starting", "trigger": trigger, "can_cancel": True,
             "started": time.time(), "updated": time.time()})
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     with open(LOG_DIR / f"instance_{name}.log", "a") as lf:
@@ -551,12 +614,42 @@ def refresh(name, trigger="manual"):
         write_json(path, {"status": status, "trigger": trigger, "started": started,
                           "updated": time.time(), "finished": time.time(), **extra})
 
+    def cancelled():
+        """Reason not to go ahead after waiting, or None."""
+        inst = get(name)
+        if cancel_flag(name).exists():
+            return "Cancelled before anything was changed."
+        if inst["disabled_by"]:
+            return "The instance is disabled. Enable it first."
+        if trigger == SCHEDULED:
+            due = last_due(inst["schedule"], datetime.datetime.fromtimestamp(started))
+            if not due or inst["schedule_set"] > started:
+                return "Skipped because the schedule was changed."
+            if time.time() - due.timestamp() > MISSED_AFTER:
+                return "Skipped because the mirror was busy for more than an hour."
+        return None
+
     with file_lock(job_lock(name)):
         try:
-            phase("waiting for the mirror")
-            with file_lock(sync_lock_path()):         # never copy a half-synced mirror
-                _refresh(name, get(name), phase)
-            update(name, last_refresh=time.time())
+            phase("waiting for the mirror", can_cancel=True)
+            while True:
+                why = cancelled()
+                if why:
+                    break
+                with file_lock(sync_lock_path(), wait=False) as got:     # never during a sync
+                    if got:
+                        with file_lock(f"{cancel_flag(name)}.lock"):
+                            why = cancelled()
+                            if not why:
+                                phase("checking")
+                        if not why:
+                            _refresh(name, get(name), phase)
+                        break
+                time.sleep(2)
+            if why:
+                finish("cancelled", error=why)
+                print(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {name}: {why}", flush=True)
+                return False
             finish("success")
             print(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {name}: done in {int(time.time() - started)}s", flush=True)
             return True
@@ -566,10 +659,33 @@ def refresh(name, trigger="manual"):
             return False
 
 
+def mirror_problem():
+    """Why the mirror may hold half-copied tables, or None. Call with the sync lock held."""
+    if (STATE_DIR / "current.json").exists():       # sync.sh removes it whenever it ends normally
+        return "The last sync was interrupted"
+    try:
+        lines = (STATE_DIR / "history.jsonl").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        try:
+            run = json.loads(line)
+        except ValueError:
+            continue
+        if run["status"] in ("failed", "cancelled"):
+            if not run["tables_total"] and not run["tables_dropped"]:
+                continue                            # ended before it touched the mirror
+            return f"The last sync was {run['status']}" if run["status"] == "cancelled" else "The last sync failed"
+        return f"{run['tables_failed']} table(s) failed in the last sync" if run["tables_failed"] else None
+    return None
+
+
 def _refresh(name, inst, phase):
-    cont = container(name)
     image = mirror_image()
-    phase("checking")
+    problem = mirror_problem()
+    if problem:
+        raise InstanceError(f"{problem}, so the mirror may be incomplete. Run a successful sync first. "
+                            "Nothing was changed.")
     size, tables = sql(MIRROR, """
         SELECT IFNULL(SUM(DATA_LENGTH + INDEX_LENGTH), 0), COUNT(*) FROM information_schema.TABLES
         WHERE TABLE_TYPE = 'BASE TABLE'
@@ -577,19 +693,31 @@ def _refresh(name, inst, phase):
     if int(tables) == 0:
         raise InstanceError("The mirror has no tables yet. Run a sync first.")
 
-    # CLONE needs identical versions, so follow the mirror's image
-    code, current = docker("inspect", "-f", "{{.Image}}", cont, check=False)
-    if code != 0 or current != image:
-        phase("creating the container")
-        build_container(name, inst, image)
-    elif not is_running(name):
-        docker("start", cont)
-    wait_ready(cont)
+    # From here to the end the instance has no port. If this process dies, it stays closed.
+    cont = staging(name)
+    try:
+        phase("closing the port")
+        build_container(name, inst, image, public=False)
+        _fill(name, inst, cont, int(size), phase)
+        update(name, ready=True, image=image, last_refresh=time.time())
+    except Exception:
+        with contextlib.suppress(Exception):
+            if ready(get(name)):                    # the old data was not touched: reopen it
+                build_container(name, inst, usable_image(inst))
+            else:
+                docker("stop", "-t", "60", cont, timeout=90)
+        raise
+    phase("opening the port")
+    build_container(name, inst, image)
+    wait_ready(container(name))
 
+
+def _fill(name, inst, cont, size, phase):
+    wait_ready(cont)
     free_kb = int(docker("exec", cont, "df", "-Pk", "/var/lib/mysql").splitlines()[-1].split()[3])
     used_kb = int(docker("exec", cont, "du", "-sk", "/var/lib/mysql", timeout=300).split()[0])
-    if (free_kb + used_kb) * 1024 < int(size) * 1.15:
-        raise InstanceError(f"Not enough disk space: the copy needs about {int(size) * 1.15 / 1024**3:.1f} GB. "
+    if (free_kb + used_kb) * 1024 < size * 1.15:
+        raise InstanceError(f"Not enough disk space: the copy needs about {size * 1.15 / 1024**3:.1f} GB. "
                             "Nothing was changed.")
 
     if NETWORK not in docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", MIRROR):
@@ -605,18 +733,17 @@ def _refresh(name, inst, phase):
             CREATE USER '{CLONE_USER}'@'%' IDENTIFIED WITH mysql_native_password BY '{secret}';
             GRANT BACKUP_ADMIN ON *.* TO '{CLONE_USER}'@'%';""")
         phase("copying", percent=0)
+        update(name, ready=False)                   # CLONE starts by dropping the old data
         _clone(cont, secret, phase)
     finally:
-        sql(MIRROR, f"DROP USER IF EXISTS '{CLONE_USER}'@'%';")
+        # Must not hide why the copy failed. A leftover user has a random password
+        # and is dropped by the next refresh.
+        with contextlib.suppress(InstanceError):
+            sql(MIRROR, f"DROP USER IF EXISTS '{CLONE_USER}'@'%';")
 
-    # Close the copied logins before the slower steps
     phase("setting up the login")
-    try:
-        wait_ready(cont)
-        apply_account(name, inst)
-    except Exception:
-        docker("stop", "-t", "60", cont, timeout=90)     # never leave copied logins open
-        raise
+    wait_ready(cont)
+    apply_account(cont, inst)
     _copy_other_engines(cont, phase)
 
 
@@ -626,18 +753,25 @@ def _clone(cont, secret, phase):
                             stderr=subprocess.PIPE, env=root_env())
     proc.stdin.write(f"CLONE INSTANCE FROM '{CLONE_USER}'@'{MIRROR}':3306 IDENTIFIED BY '{secret}';\n".encode())
     proc.stdin.close()
+    seen, moved = None, time.time()
     while proc.poll() is None:
+        if time.time() - moved > STALLED_AFTER:
+            proc.kill()
+            raise InstanceError(f"The copy stopped making progress for {STALLED_AFTER // 60} minutes and was "
+                                "aborted. The instance has no complete data; refresh it again.")
         time.sleep(2)
         with contextlib.suppress(InstanceError, ValueError, IndexError):
             done, total = sql(cont, "SELECT IFNULL(SUM(DATA),0), IFNULL(SUM(ESTIMATE),0) "
                                     "FROM performance_schema.clone_progress;")[0]
+            if done != seen:
+                seen, moved = done, time.time()
             if int(total):
                 phase("copying", percent=min(99, int(int(done) * 100 / int(total))))
     err = proc.stderr.read()
-    # Success looks like a failure here: MySQL shuts down to swap the data in and
-    # Docker's restart policy starts it again (3707 = no supervisor, 2013 = gone away)
+    # Success looks like a failure here: MySQL shuts down to swap the data in, and we
+    # start the container again (3707 = no supervisor, 2013 = gone away)
     if proc.returncode != 0 and b"ERROR 3707" not in err and b"ERROR 2013" not in err:
-        raise InstanceError(f"Copy failed: {mysql_error(err)}. The instance may be empty; refresh it again.")
+        raise InstanceError(f"Copy failed: {mysql_error(err)}. The instance has no complete data; refresh it again.")
     phase("restarting MySQL")
     end = time.time() + 600
     while time.time() < end:
@@ -646,7 +780,10 @@ def _clone(cont, secret, phase):
             if rows and rows[0][0] == "Completed":
                 return
             if rows and rows[0][0] == "Failed":
-                raise RuntimeError(f"Copy failed: {rows[0][2]}. The instance may be empty; refresh it again.")
+                raise RuntimeError(f"Copy failed: {rows[0][2]}. The instance has no complete data; refresh it again.")
+        with contextlib.suppress(InstanceError):
+            if docker("inspect", "-f", "{{.State.Status}}", cont) == "exited":
+                docker("start", cont)
         time.sleep(2)
     raise InstanceError(f"MySQL did not come back after the copy — see: docker logs {cont}")
 
@@ -675,8 +812,12 @@ def _copy_other_engines(cont, phase):
                      "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF", "--hex-blob",
                      "--default-character-set=utf8mb4", "--max-allowed-packet=1G", db, *tables[i:i + 100]],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=root_env())
-                load_ = subprocess.run(_mysql_cmd(cont, "--max-allowed-packet=1G", db), stdin=dump.stdout,
-                                       capture_output=True, env=root_env())
+                try:
+                    load_ = subprocess.run(_mysql_cmd(cont, "--max-allowed-packet=1G", db), stdin=dump.stdout,
+                                           capture_output=True, env=root_env(), timeout=LOAD_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    dump.kill()
+                    raise InstanceError(f"Loading non-InnoDB tables of {db} took too long and was aborted")
                 dump.stdout.close()
                 err = dump.stderr.read()
                 if dump.wait() != 0:
@@ -713,7 +854,7 @@ def run_due(now=None):
         if ts <= max(inst.get("last_auto") or 0, inst["schedule_set"]) or now.timestamp() - ts > MISSED_AFTER:
             continue
         with contextlib.suppress(InstanceError):        # busy: try again on the next tick
-            start_refresh(name, "schedule")
+            start_refresh(name, SCHEDULED)
             update(name, last_auto=ts)
 
 

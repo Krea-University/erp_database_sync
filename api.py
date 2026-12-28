@@ -1436,7 +1436,13 @@ if __name__ == "__main__":
     instances_api.start_scheduler()
     try:
         from waitress import serve
-        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=60, ident="erp-sync")
+        # Take the client's address from X-Forwarded-For, but only when the proxy itself connects.
+        # Without this every client behind the proxy shares one login throttle.
+        proxy = instances.env_value("TRUSTED_PROXY")
+        trust = {"trusted_proxy": proxy, "trusted_proxy_count": 1,
+                 "trusted_proxy_headers": {"x-forwarded-for"}} if proxy else {}
+        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=60, ident="erp-sync",
+              clear_untrusted_proxy_headers=True, **trust)
     except ImportError:
         print("  [WARN] waitress not installed — falling back to Flask dev server", flush=True)
         app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

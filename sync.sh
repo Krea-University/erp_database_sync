@@ -297,8 +297,8 @@ finish() {
   elif [[ "$failed" -gt 0 || "$OBJ_FAILED" -gt 0 ]];   then status="partial"
   fi
 
-  # Save fingerprints of every table that was restored OK. Failed tables keep
-  # their old fingerprint, so the next run retries them automatically.
+  # Save fingerprints of every table that was restored OK. Failed tables have
+  # none (dropped before copying), so the next run retries them automatically.
   if [[ "$REACHED_COPY" == "1" ]]; then
     awk -F'\t' -v OFS='\t' '
       FILENAME == ARGV[1] { if ($1 == "OK") ok[$2 FS $3] = $4; next }
@@ -527,6 +527,12 @@ fi
 # ── 4. Copy changed tables in parallel ────────────────────────────────────────
 REACHED_COPY=1
 if [[ "$JOB_TOTAL" -gt 0 ]]; then
+  # Forget these fingerprints first; finish() saves them again for tables that were
+  # restored. Otherwise a table left half-loaded by a stopped full sync still matches
+  # its old fingerprint and the next incremental run would skip it.
+  awk -F'\t' 'FILENAME == ARGV[1] { job[$1 FS $2] = 1; next } !(($1 FS $2) in job)' \
+    "${WORK}/jobs.tsv" "$FP_FILE" > "${FP_FILE}.tmp" && mv -f "${FP_FILE}.tmp" "$FP_FILE"
+
   if [[ "${FAST_RESTORE_DISABLE_REDO:-0}" == "1" && "$JOB_TOTAL" -gt 50 ]]; then
     if local_query -e "ALTER INSTANCE DISABLE INNODB REDO_LOG;" 2>>"$LOG_FILE"; then
       REDO_DISABLED=1
