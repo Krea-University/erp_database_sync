@@ -42,12 +42,57 @@ command -v pigz &>/dev/null && GZIP_CMD="pigz -1"
 log()   { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
 human() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
 
+# ── Prod SSL (e.g. Cloud SQL "require SSL") ───────────────────────────────────
+# Each PROD_DB_SSL_CA/CERT/KEY is either the PEM text itself ("-----BEGIN ...",
+# multi-line or with literal \n) or a host path (relative = relative to this
+# script). The MySQL client runs inside the container, so copy_prod_ssl()
+# writes them there and PROD_SSL_ARGS points at the in-container copies.
+SSL_DIR_IN_CONTAINER="/tmp/erp_sync_ssl"
+abs_path() { [[ "$1" == /* ]] && echo "$1" || echo "${SCRIPT_DIR}/$1"; }
+
+PROD_SSL_ARGS=()
+if [[ -n "${PROD_DB_SSL_CA:-}${PROD_DB_SSL_CERT:-}${PROD_DB_SSL_KEY:-}" ]]; then
+  # VERIFY_CA, not VERIFY_IDENTITY: Cloud SQL's server cert CN is
+  # "project:instance", which never matches a host IP.
+  PROD_SSL_ARGS+=("--ssl-mode=${PROD_DB_SSL_MODE:-VERIFY_CA}")
+  [[ -n "${PROD_DB_SSL_CA:-}"   ]] && PROD_SSL_ARGS+=("--ssl-ca=${SSL_DIR_IN_CONTAINER}/server-ca.pem")
+  [[ -n "${PROD_DB_SSL_CERT:-}" ]] && PROD_SSL_ARGS+=("--ssl-cert=${SSL_DIR_IN_CONTAINER}/client-cert.pem")
+  [[ -n "${PROD_DB_SSL_KEY:-}"  ]] && PROD_SSL_ARGS+=("--ssl-key=${SSL_DIR_IN_CONTAINER}/client-key.pem")
+elif [[ -n "${PROD_DB_SSL_MODE:-}" ]]; then
+  PROD_SSL_ARGS+=("--ssl-mode=${PROD_DB_SSL_MODE}")
+fi
+
+copy_prod_ssl() {
+  local var val src name
+  [[ -n "${PROD_DB_SSL_CA:-}${PROD_DB_SSL_CERT:-}${PROD_DB_SSL_KEY:-}" ]] || return 0
+  docker exec "$MYSQL_CONTAINER" sh -c "rm -rf '${SSL_DIR_IN_CONTAINER}' && mkdir -p '${SSL_DIR_IN_CONTAINER}'"
+  for var in PROD_DB_SSL_CA:server-ca.pem PROD_DB_SSL_CERT:client-cert.pem PROD_DB_SSL_KEY:client-key.pem; do
+    name="${var#*:}"; var="${var%%:*}"
+    val="${!var:-}"
+    [[ -n "$val" ]] || continue
+    if [[ "$val" == *"-----BEGIN "* ]]; then
+      # Inline PEM — piped straight into the container, never written on the host
+      val="${val//\\n/$'\n'}"
+      printf '%s\n' "$val" | docker exec -i "$MYSQL_CONTAINER" sh -c "cat > '${SSL_DIR_IN_CONTAINER}/${name}'"
+      continue
+    fi
+    src="$(abs_path "$val")"
+    if [[ ! -r "$src" ]]; then
+      log "[ERROR] \$${var} is neither PEM text nor a readable file: ${src}"
+      exit 1
+    fi
+    docker cp -q "$src" "${MYSQL_CONTAINER}:${SSL_DIR_IN_CONTAINER}/${name}"
+  done
+  docker exec "$MYSQL_CONTAINER" sh -c "chmod 600 '${SSL_DIR_IN_CONTAINER}'/*.pem"
+}
+
 # ── MySQL helpers ─────────────────────────────────────────────────────────────
 # Passwords travel via MYSQL_PWD (docker exec -e NAME copies it from our env),
 # so they never show up in `ps` output on the host.
 remote_sql() {
   MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" mysql \
     --host="$PROD_DB_HOST" --port="$PROD_DB_PORT" --user="$PROD_DB_USER" \
+    "${PROD_SSL_ARGS[@]}" \
     --batch --skip-column-names --default-character-set=utf8mb4 "$@"
 }
 
@@ -55,6 +100,7 @@ remote_dump() {
   # shellcheck disable=SC2086
   MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" mysqldump \
     --host="$PROD_DB_HOST" --port="$PROD_DB_PORT" --user="$PROD_DB_USER" \
+    "${PROD_SSL_ARGS[@]}" \
     --single-transaction --quick --skip-lock-tables --no-tablespaces \
     --set-gtid-purged=OFF --hex-blob --default-character-set=utf8mb4 \
     --max-allowed-packet=1G ${MYSQLDUMP_EXTRA_OPTS:-} "$@"
@@ -348,6 +394,10 @@ if [[ -z "$MYSQL_CONTAINER" ]]; then
   exit 1
 fi
 export MYSQL_CONTAINER
+copy_prod_ssl
+if [[ ${#PROD_SSL_ARGS[@]} -gt 0 ]]; then
+  log "SSL     : ${PROD_SSL_ARGS[0]#--ssl-mode=} (certs from ${PROD_DB_SSL_CA:+CA }${PROD_DB_SSL_CERT:+cert }${PROD_DB_SSL_KEY:+key})"
+fi
 
 # ── 1. Remote metadata ────────────────────────────────────────────────────────
 write_state "scanning"
