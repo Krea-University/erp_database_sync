@@ -20,6 +20,9 @@ import pathlib
 from functools import wraps
 from flask import Flask, jsonify, request, Response
 
+import instances
+import instances_api
+
 app = Flask(__name__)
 SCRIPT_DIR  = pathlib.Path(__file__).resolve().parent
 CRON_MARKER = "# erp_database_sync"
@@ -68,6 +71,7 @@ BACKUP_DIR = os.environ.get("BACKUP_DIR") or str(SCRIPT_DIR / "backups")
 LOG_DIR    = os.environ.get("LOG_DIR")    or str(SCRIPT_DIR / "logs")
 STATE_DIR  = os.environ.get("STATE_DIR")  or str(SCRIPT_DIR / "state")
 SYNC_SH    = str(SCRIPT_DIR / "sync.sh")
+app.register_blueprint(instances_api.bp)
 
 
 # ── Token auth decorator ──────────────────────────────────────────────────────
@@ -337,7 +341,8 @@ def _log_files():
 
 
 def _system_log_files():
-    return [p for p in (f"{LOG_DIR}/api.log", f"{LOG_DIR}/launcher.log", f"{LOG_DIR}/cron.log")
+    return [p for p in (f"{LOG_DIR}/api.log", f"{LOG_DIR}/launcher.log", f"{LOG_DIR}/cron.log",
+                        *sorted(glob.glob(f"{LOG_DIR}/instance_*.log")))
             if os.path.isfile(p)]
 
 
@@ -514,6 +519,8 @@ def _start_sync():
     with _launch_lock:
         if _current_run():
             return jsonify({"error": "A sync is already running"}), 409
+        if instances.mirror_busy():
+            return jsonify({"error": "An instance is being refreshed from the mirror. Try again when it is done."}), 409
         os.makedirs(LOG_DIR, exist_ok=True)
         cmd = ["bash", SYNC_SH] + ([f"--{mode}"] if mode else [])
         with open(f"{LOG_DIR}/launcher.log", "a") as lf:
@@ -901,6 +908,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
     <span class="env-pill">LIVE</span>
   </div>
   <div class="nav-right">
+    <a class="btn btn-outline btn-sm" href="/instances">Instances</a>
     <div class="conn-status">
       <span class="conn-dot" id="connDot"></span>
       <span id="connLabel">Not connected</span>
@@ -1425,9 +1433,16 @@ if __name__ == "__main__":
     print(f"  Log dir    : {LOG_DIR}")
     print(f"  State dir  : {STATE_DIR}")
     print(f"  Auth token : {'SET' if API_TOKEN else 'NOT SET - add API_TOKEN to .env'}\n", flush=True)
+    instances_api.start_scheduler()
     try:
         from waitress import serve
-        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=60, ident="erp-sync")
+        # Take the client's address from X-Forwarded-For, but only when the proxy itself connects.
+        # Without this every client behind the proxy shares one login throttle.
+        proxy = instances.env_value("TRUSTED_PROXY")
+        trust = {"trusted_proxy": proxy, "trusted_proxy_count": 1,
+                 "trusted_proxy_headers": {"x-forwarded-for"}} if proxy else {}
+        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=60, ident="erp-sync",
+              clear_untrusted_proxy_headers=True, **trust)
     except ImportError:
         print("  [WARN] waitress not installed — falling back to Flask dev server", flush=True)
         app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
