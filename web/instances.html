@@ -27,6 +27,8 @@ progress { width:100%; height:6px; accent-color:var(--blue); }
 label { display:block; font-size:.82rem; font-weight:600; margin-top:.9rem; }
 label.check { font-weight:400; margin-top:.4rem; display:flex; gap:.5rem; align-items:center; }
 input:not([type=checkbox]), select { display:block; width:100%; margin-top:.3rem; padding:.55rem .7rem; background:var(--surface); border:1px solid #8c98a4; border-radius:var(--r-sm); color:var(--text); font:inherit; }
+.dbs { max-height:220px; overflow:auto; padding:0 .8rem .8rem; margin-top:.5rem; border:1px solid var(--border); border-radius:var(--r-sm); }
+label.live { margin-top:1.1rem; font-weight:600; }
 .hint { font-weight:400; color:var(--muted); font-size:.78rem; }
 .login { max-width:400px; margin:0 auto 1.5rem; padding:1.75rem; }
 dialog { margin:auto; width:min(460px,calc(100vw - 2rem)); max-height:90vh; overflow:auto; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:var(--r); padding:1.5rem; }
@@ -176,17 +178,21 @@ const busy = i => !!i.job && i.job.status === 'running';
 const when = t => t ? new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'never';
 function sched(s) {
   return s.type === 'manual' ? 'Only when someone clicks Refresh'
+    : s.type === 'hours' ? `Copied every ${s.every === 1 ? 'hour' : s.every + ' hours'}, at ${String(s.minute).padStart(2, '0')} minutes past`
     : s.type === 'daily' ? `Every day at ${s.time}` : `Every ${DAYS[s.day]} at ${s.time}`;
 }
 function status(i) {
   if (busy(i)) return `<div class="st busy">Refreshing</div><div class="sub">${x(i.job.phase)}${i.job.percent != null ? ` (${i.job.percent}%)` : ''}</div>
     <progress max="100" aria-label="Refresh progress" ${i.job.percent != null ? `value="${i.job.percent}"` : ''}></progress>`;
-  const s = i.state === 'running' ? ['on', 'Enabled'] : i.state === 'restarting' ? ['bad', 'Failing to start'] : i.disabled_by ? ['off', i.disabled_by === 'admin' ? 'Disabled by administrator' : 'Disabled']
+  const r = i.replica;
+  const s = r && r.lag != null ? ['on', r.lag < 5 ? 'Live, up to date' : `Live, ${ago(r.lag)} behind`]
+    : r ? ['bad', r.stopped ? 'Live copy stopped' : 'Reconnecting to production'] : i.state === 'running' ? ['on', 'Enabled'] : i.state === 'restarting' ? ['bad', 'Failing to start'] : i.disabled_by ? ['off', i.disabled_by === 'admin' ? 'Disabled by administrator' : 'Disabled']
     : i.state === 'unknown' ? ['off', 'Status unknown'] : ['bad', i.ready ? 'Stopped' : 'No complete data'];
   const failed = i.job && i.job.status === 'failed' ? `<div class="err">Last refresh failed: ${x(i.job.error)}</div>`
     : i.job && i.job.status === 'cancelled' ? `<div class="sub">Last refresh did not run: ${x(i.job.error)}</div>` : '';
-  return `<div class="st ${s[0]}">${s[1]}</div><div class="sub">Data from ${x(when(i.last_refresh))}</div>${failed}`;
+  return `<div class="st ${s[0]}">${s[1]}</div><div class="sub">${i.live ? 'Live since' : 'Data from'} ${x(when(i.last_refresh))}</div>${r && r.lag == null && r.error ? `<div class="err">${x(r.error)}</div>` : ''}${failed}`;
 }
+const ago = s => s < 90 ? `${s} seconds` : s < 5400 ? `${Math.round(s / 60)} minutes` : `${Math.round(s / 3600)} hours`;
 function card(i) {
   const b = busy(i) ? 'disabled' : '', on = i.state === 'running' || i.state === 'restarting';
   const held = i.disabled_by === 'admin' && !data.admin;
@@ -194,11 +200,11 @@ function card(i) {
   return `<article class="inst">
     <div><h3>${x(i.label || i.name)}</h3><div class="sub">${i.label ? x(i.name) + ', ' : ''}${x(i.memory)} memory</div></div>
     <div><div class="mono">${x(location.hostname)}:${i.port}</div><div class="sub">MySQL user <span class="mono">${x(i.db_user)}</span></div></div>
-    <div>${status(i)}<div class="sub">${x(sched(i.schedule))}</div></div>
+    <div>${status(i)}<div class="sub">${x(i.live ? 'Read-only copy of ' + i.live.join(', ') : sched(i.schedule))}</div></div>
     <div class="acts">
       ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', '', b || (held ? 'disabled title="Disabled by an administrator"' : !i.ready && !i.disabled_by ? 'disabled title="Refresh it first"' : ''))}
-      ${busy(i) && i.job.can_cancel ? act('cancel', 'Cancel refresh') : act('refresh', 'Refresh', '', b || (i.disabled_by ? 'disabled title="Enable it first"' : ''))}
-      ${act('schedule', 'Schedule')}
+      ${busy(i) && i.job.can_cancel ? act('cancel', 'Cancel refresh') : act('refresh', i.live ? 'Rebuild' : 'Refresh', '', b || (i.disabled_by ? 'disabled title="Enable it first"' : ''))}
+      ${i.live ? '' : act('schedule', 'Schedule')}
       ${act('password', 'Password', '', b || (i.state === 'running' ? '' : 'disabled title="Enable it first"'))}
       ${data.admin ? act('edit', 'Edit', '', b) + act('delete', 'Delete', 'dan', b) : ''}
     </div></article>`;
@@ -229,17 +235,46 @@ function showSecret(port, user, pw) {
 }
 function schedFields(s) {
   return `<label>Refresh from the mirror<select name="stype">
-      <option value="manual">Only when someone clicks Refresh</option><option value="daily">Every day</option><option value="weekly">Every week</option></select></label>
+      <option value="manual">Only when someone clicks Refresh</option><option value="hours">Every few hours</option><option value="daily">Once every 24 hours</option><option value="weekly">Once a week</option></select></label>
+    <div data-if="hours"><label>How often<select name="severy">${[1, 2, 3, 4, 6, 8, 12].map(h => `<option value="${h}">${h === 1 ? 'Every hour' : `Every ${h} hours`}</option>`).join('')}</select></label>
+      <label>Minutes past the hour <span class="hint">pick a time when no sync from production is starting</span><input type="number" name="smin" min="0" max="59" required value="${x(s.minute ?? 30)}"></label></div>
     <div data-if="weekly"><label>Day<select name="sday">${DAYS.map((d, n) => `<option value="${n}">${d}</option>`).join('')}</select></label></div>
-    <div data-if="daily weekly"><label>Time (server time)<input type="time" name="stime" value="${x(s.time || '03:00')}"></label>
-      <p class="hint">Each refresh erases changes made in this instance.</p></div>`;
+    <div data-if="daily weekly"><label>Time (server time)<input type="time" name="stime" value="${x(s.time || '03:00')}"></label></div>
+    <p class="hint" data-if="hours daily weekly">Each copy erases the changes made in this instance and closes its port while it runs. The data is as new as the last sync from production.</p>`;
 }
 function wireSched(s) {
   const f = $('dlgForm'), sync = () => f.querySelectorAll('[data-if]').forEach(d => d.hidden = !d.dataset.if.split(' ').includes(f.stype.value));
-  f.stype.value = s.type; f.sday.value = s.day ?? 6; f.stype.onchange = sync; sync();
+  f.stype.value = s.type; f.sday.value = s.day ?? 6; f.severy.value = s.every ?? 4; f.stype.onchange = sync; sync();
 }
 const readSched = f => f.stype.value === 'manual' ? { type: 'manual' }
+  : f.stype.value === 'hours' ? { type: 'hours', every: +f.severy.value, minute: +f.smin.value }
   : { type: f.stype.value, time: f.stime.value, ...(f.stype.value === 'weekly' ? { day: +f.sday.value } : {}) };
+
+// ── Live copy ──
+const liveFields = `<label class="check live"><input type="checkbox" name="live"><span>Live copy <span class="hint">read-only, follows production within seconds</span></span></label>
+  <div class="dbs" hidden></div>`;
+function wireLive(current, onChange) {
+  const f = $('dlgForm'), box = f.querySelector('.dbs');
+  f.live.checked = !!current;
+  const show = async () => {
+    box.hidden = !f.live.checked; onChange(f.live.checked);
+    if (box.hidden || box.dataset.loaded) return;
+    box.innerHTML = '<p class="hint">Reading the databases on production...</p>';
+    try {
+      const { databases } = await api('GET', '/api/production/databases');
+      box.innerHTML = '<label>Databases to follow</label>' + databases.map(d => `<label class="check"><input type="checkbox" name="db" value="${x(d)}" ${current?.includes(d) ? 'checked' : ''}>${x(d)}</label>`).join('');
+      box.dataset.loaded = 1;
+    } catch (e) { box.innerHTML = `<p class="err">${x(e.message)}</p>`; }
+  };
+  f.live.onchange = show; return show();
+}
+function readLive(f) {
+  if (!f.live.checked) return null;
+  if (!f.querySelector('.dbs').dataset.loaded) throw new Error('The databases on production could not be read');
+  const dbs = [...f.querySelectorAll('[name=db]:checked')].map(c => c.value);
+  if (!dbs.length) throw new Error('Tick at least one database for the live copy');
+  return dbs;
+}
 
 const acts = {
   async new() {
@@ -251,13 +286,14 @@ const acts = {
       <label>Memory <span class="hint">for example 512M or 2G</span><input name="memory" required value="512M" pattern="[1-9][0-9]*[MG]"></label>
       <label>MySQL user <span class="hint">empty = same as the name</span><input name="dbuser" pattern="[A-Za-z0-9_]{1,32}" autocomplete="off"></label>
       <label>MySQL password <span class="hint">empty = generate one</span><input name="dbpass" type="password" minlength="8" autocomplete="new-password"></label>
-      ${schedFields({})}`, 'Create', async f => {
+      ${liveFields}<div id="timing">${schedFields({})}</div>`, 'Create', async f => {
       const r = await api('POST', '/api/instances', { name: f.iname.value, label: f.label.value, port: +f.port.value,
-        memory: f.memory.value, db_user: f.dbuser.value, db_password: f.dbpass.value, schedule: readSched(f) });
+        memory: f.memory.value, db_user: f.dbuser.value, db_password: f.dbpass.value, live: readLive(f), schedule: f.live.checked ? { type: 'manual' } : readSched(f) });
       const p = f.port.value;
       return () => showSecret(p, r.db_user, r.db_password);
     });
     wireSched({ type: 'manual' });
+    wireLive(null, on => { $('timing').hidden = on; $('dlgForm').smin.disabled = on; });
   },
   async enable(i) { note('Starting ' + i.name + '...'); await api('POST', `/api/instances/${i.name}/enable`); note(i.name + ' is enabled'); load(); },
   disable(i) {
@@ -265,6 +301,8 @@ const acts = {
       'Disable', async () => { await api('POST', `/api/instances/${i.name}/disable`); note(i.name + ' is disabled'); }, 'dan');
   },
   refresh(i) {
+    if (i.live) return dialog(`Rebuild ${i.name}?`, `<p>This copies ${x(i.live.join(', '))} from production again. Use it when the live copy has stopped.</p>
+      <p>The instance is unavailable while it runs.</p>`, 'Rebuild', async () => { await api('POST', `/api/instances/${i.name}/refresh`); });
     dialog(`Refresh ${i.name}?`, `<p><strong>This erases every change made in ${x(i.name)}</strong> and replaces it with the latest copy of production from the mirror.</p>
       <p>The instance is unavailable while it runs.</p>`, 'Erase and refresh', async () => { await api('POST', `/api/instances/${i.name}/refresh`); }, 'dan');
   },
@@ -285,9 +323,18 @@ const acts = {
     dialog(`Edit ${i.name}`, `<label>Label<input name="label" maxlength="80" value="${x(i.label)}"></label>
       <label>Port<input name="port" type="number" min="1024" max="65535" required value="${i.port}"></label>
       <label>Memory<input name="memory" required value="${x(i.memory)}" pattern="[1-9][0-9]*[MG]"></label>
-      <p class="hint">Changing the port or memory restarts the instance. Its data is kept.</p>`, 'Save', async f => {
-      await api('PATCH', `/api/instances/${i.name}`, { label: f.label.value, port: +f.port.value, memory: f.memory.value }); note('Saved');
+      <p class="hint">Changing the port or memory restarts the instance. Its data is kept.</p>
+      ${liveFields}<p class="err" id="erases" hidden>Saving erases everything in this instance and copies it again.</p>`, 'Save', async f => {
+      const live = f.live.checked === !!i.live && !f.querySelector('.dbs').dataset.loaded ? i.live : readLive(f);
+      await api('PATCH', `/api/instances/${i.name}`, { label: f.label.value, port: +f.port.value, memory: f.memory.value,
+        ...(same(live, i.live) ? {} : { live }) }); note('Saved');
     });
+    const same = (a, b) => JSON.stringify(a ? [...a].sort() : null) === JSON.stringify(b ? [...b].sort() : null);
+    const f = $('dlgForm'), warn = () => {
+      const now = f.live.checked ? [...f.querySelectorAll('[name=db]:checked')].map(c => c.value) : null;
+      $('erases').hidden = f.live.checked && !f.querySelector('.dbs').dataset.loaded ? !!i.live : same(now, i.live);
+    };
+    f.onchange = warn; wireLive(i.live, warn).then(warn);
   },
   delete(i) {
     dialog(`Delete ${i.name}?`, `<p><strong>The instance and all its data are deleted permanently.</strong> To only close the port, use Disable.</p>

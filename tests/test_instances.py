@@ -260,5 +260,83 @@ class Containers(Base):
         self.assertIs(core.build_container.call_args.kwargs["start"], False)
 
 
+class Live(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(core.subprocess, "Popen")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_only_an_administrator_can_switch_to_live(self):
+        path = "/api/instances/alpha"
+        self.assertEqual(self.http.patch(path, headers=self.user(), json={"live": ["erp"]}).status_code, 403)
+        self.assertEqual(self.http.get("/api/production/databases", headers=self.user()).status_code, 403)
+        self.assertEqual(self.http.patch(path, headers=ADMIN, json={"live": ["erp"]}).status_code, 200)
+        # The data there is still the old copy until the worker replaces it
+        self.assertIsNone(core.get("alpha").get("live"))
+        self.assertEqual(core.get("alpha")["next_live"], ["erp"])
+
+    def test_bad_database_lists_are_refused(self):
+        for dbs in ([], "erp", ["a b"], ["a`b"], ["x.y"], [1]):
+            with self.assertRaises(core.InstanceError):
+                core.check_live(dbs)
+
+    def test_failed_switch_keeps_the_old_copy(self):
+        core.start_refresh("alpha", "admin", ["erp"])
+        with mock.patch.object(core, "_check_source", side_effect=core.InstanceError("no")), \
+                mock.patch.object(core, "usable_image", lambda i: "img"):
+            core.refresh("alpha", "admin")
+        inst = core.get("alpha")
+        self.assertTrue(core.ready(inst))
+        self.assertIsNone(inst.get("live"))
+        self.assertNotIn("next_live", inst)
+
+    def test_live_build_does_not_wait_for_a_sync(self):
+        core.update("alpha", live=["erp"])
+        with mock.patch.object(core, "_build_live") as build, mock.patch.object(core, "_refresh") as normal, \
+                mock.patch.object(core, "sync_lock_path", side_effect=AssertionError):
+            self.assertTrue(core.refresh("alpha"))
+        self.assertEqual(build.call_args.args[1]["live"], ["erp"])
+        normal.assert_not_called()
+
+    def test_scheduler_leaves_live_instances_alone(self):
+        core.update("alpha", schedule={"type": "hours", "every": 1, "minute": 0})
+        now = datetime.datetime(2026, 7, 1, 10, 5)
+        with mock.patch.object(core, "start_refresh") as start:
+            core.run_due(now)
+            start.assert_called_once()
+            core.update("alpha", live=["erp"], last_auto=0)
+            core.run_due(now)
+            start.assert_called_once()
+
+    def test_source_settings(self):
+        env = {"PROD_DB_HOST": "h", "PROD_DB_USER": "u", "PROD_DB_PASS": "p",
+               "PROD_DB_SSL_CA": "-----BEGIN CERTIFICATE-----\\nabc\\n-----END CERTIFICATE-----"}
+        with mock.patch.object(core, "env_value", lambda k, d="": env.get(k, d)):
+            src = core.source()
+        self.assertEqual(src["pem"]["ca"], "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n")
+        self.assertEqual((src["port"], src["ssl_mode"]), (3306, "VERIFY_CA"))
+
+
+class Hours(unittest.TestCase):
+    def test_every_few_hours(self):
+        s = core.check_schedule({"type": "hours", "every": 6, "minute": 15})
+        at = lambda h, m: core.last_due(s, datetime.datetime(2026, 7, 2, h, m))
+        self.assertEqual(at(6, 15), datetime.datetime(2026, 7, 2, 6, 15))
+        self.assertEqual(at(6, 14), datetime.datetime(2026, 7, 2, 0, 15))
+        self.assertEqual(at(0, 5), datetime.datetime(2026, 7, 1, 18, 15))
+        for bad in ({"every": 5}, {"every": True}, {"every": 2, "minute": 60}, {"every": 2, "minute": "5"}):
+            with self.assertRaises(core.InstanceError):
+                core.check_schedule({"type": "hours", **bad})
+
+
+class EnvFile(unittest.TestCase):
+    def test_values_over_several_lines(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(core, "SCRIPT_DIR", pathlib.Path(d)):
+            pathlib.Path(d, ".env").write_text('A="-----BEGIN X\nC=no\n-----END X"\nB=\'[\n 1\n]\'\nC=yes # note\nD="a\\$b"\n')
+            self.assertEqual(core.env_value("A"), "-----BEGIN X\nC=no\n-----END X")
+            self.assertEqual([core.env_value(k) for k in "BCD"], ["[\n 1\n]", "yes", "a$b"])
+
+
 if __name__ == "__main__":
     unittest.main()

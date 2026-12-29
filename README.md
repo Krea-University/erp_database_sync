@@ -374,6 +374,7 @@ Production ──sync.sh──▶ mirror (mysql_local :3306) ──clone──�
 ```
 
 Production is still read only once per sync; instances are copied from the mirror on this server.
+The exception is a [live copy](#live-copy), which follows production directly.
 
 1. Run at least one sync, then restart the dashboard: `./start_api.sh restart`
 2. Open `http://<server-ip>:8080/instances` and sign in with *Use admin token* (`API_TOKEN`)
@@ -384,7 +385,7 @@ Production is still read only once per sync; instances are copied from the mirro
 |---|---|---|
 | Disable / Enable | Admin, assigned user | Closes / opens the port. Data is kept and memory is freed. A user cannot enable what an admin disabled |
 | Refresh | Admin, assigned user | **Erases all changes in the instance** and copies the mirror again. Can be cancelled while it waits for a sync |
-| Schedule | Admin, assigned user | Manual (default), daily or weekly refresh. Skipped while disabled, or if it cannot start within an hour (server off, mirror busy) |
+| Schedule | Admin, assigned user | Manual (default), every 1-12 hours, once every 24 hours, or weekly. The dashboard runs it, so no cron entry is needed. Skipped while disabled, or if it cannot start within an hour (server off, mirror busy) |
 | Password | Admin, assigned user | New MySQL password for the instance |
 | Create, edit, delete, users | Admin | Delete also removes the data |
 
@@ -404,6 +405,28 @@ Good to know:
 - The dashboard is plain HTTP. Put it behind an HTTPS reverse proxy if it is used outside a trusted network,
   and set `TRUSTED_PROXY` in `.env` to the proxy's address (e.g. `127.0.0.1`) so failed sign-ins are counted
   per person, not for everyone together. The proxy must set `X-Forwarded-For`.
+
+### Live copy
+
+Tick **Live copy** when creating or editing an instance, then tick the databases to follow. The instance becomes
+read-only and receives every change from production within seconds, through MySQL replication. The other
+instances and the sync are not affected. Switching an instance to or from live erases it.
+
+Production needs:
+
+- MySQL 5.7 or 8.0 with `log_bin=ON`, `gtid_mode=ON`, `binlog_format=ROW`, `binlog_row_image=FULL`.
+  On Cloud SQL, turn on *point-in-time recovery* (binary logging); this can restart the server.
+- One more right for the login in `PROD_DB_USER`, granted by an administrator:
+  `GRANT REPLICATION SLAVE ON *.* TO 'erp_sync_ro'@'<host>';`
+
+The app checks all of this before it erases anything. Good to know:
+
+- The first copy reads the ticked databases in full from production, without locking tables. Start it at a quiet time.
+- Production keeps its binary logs for a limited time. If a live copy is disabled for longer, it stops with an
+  error; click **Rebuild**.
+- Production's logins are never copied. Only the instance's own user can connect, and it can only read.
+- A view that uses a database you did not tick is left out; the instance's log names it.
+- The replication password is stored inside the instance's volume. After changing `PROD_DB_PASS`, rebuild.
 
 Moving a VM's changed data into an instance (after creating it; do not refresh it afterwards):
 

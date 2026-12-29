@@ -140,10 +140,17 @@ def list_instances():
     out = []
     for name, i in sorted(core.load().items(), key=lambda kv: kv[1]["port"]):
         if who["admin"] or name in who["instances"]:
+            state = "unknown" if docker_error else states.get(name, "missing")
+            replica = None
+            if i.get("live") and state == "running":
+                try:
+                    replica = core.replica_status(core.container(name), timeout=5)
+                except InstanceError as e:
+                    replica = {"lag": None, "error": str(e), "stopped": False}
             out.append({"name": name, "label": i["label"], "port": i["port"], "db_user": i["db_user"],
                         "memory": i["memory"], "schedule": i["schedule"], "disabled_by": i["disabled_by"],
                         "last_refresh": i["last_refresh"], "ready": core.ready(i), "job": core.job(name),
-                        "state": "unknown" if docker_error else states.get(name, "missing")})
+                        "state": state, "live": i.get("live"), "replica": replica})
     res = {"user": who["name"], "admin": who["admin"], "instances": out, "docker_error": docker_error}
     if who["admin"]:
         res["users"] = [{"name": n, "instances": u["instances"]}
@@ -157,12 +164,18 @@ def suggest_port():
     return jsonify({"port": core.suggest_port()})
 
 
+@bp.get("/api/production/databases")
+@admin_only
+def production_databases():
+    return jsonify({"databases": core.source_databases()})
+
+
 @bp.post("/api/instances")
 @admin_only
 def create_instance():
     d = body()
     password = core.create(d.get("name"), d.get("port"), d.get("label") or "", d.get("db_user") or "",
-                           d.get("db_password") or "", d.get("memory") or "512M", d.get("schedule"))
+                           d.get("db_password") or "", d.get("memory") or "512M", d.get("schedule"), d.get("live"))
     log.info("instance %s created", d["name"])
     return jsonify({"status": "creating", "db_password": password,
                     "db_user": core.get(d["name"])["db_user"]}), 201
@@ -178,6 +191,8 @@ def edit_instance(name):
         core.set_schedule(name, d["schedule"])
     if set(d) & {"label", "port", "memory"}:
         core.edit(name, d.get("label"), d.get("port"), d.get("memory"))
+    if "live" in d:
+        core.set_live(name, d["live"], g.who["name"])
     return jsonify({"status": "saved"})
 
 

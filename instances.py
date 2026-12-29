@@ -8,6 +8,9 @@ MySQL's CLONE, so extra instances put no load on production.
 
 A refresh REPLACES everything in the instance, including its users' changes.
 
+A "live" instance is different: it is read-only and follows the chosen production
+databases through MySQL replication, without the mirror.
+
 Usage:
   python3 instances.py list
   python3 instances.py refresh <name>
@@ -42,10 +45,13 @@ CLONE_USER = "erp_clone_tmp"
 SCHEDULED  = "@schedule"        # job trigger; '@' cannot start a username
 STALLED_AFTER = 900             # give up on a copy that has not moved for 15 minutes
 LOAD_TIMEOUT  = 2 * 3600        # per batch of non-InnoDB tables
+SYSTEM_DBS = "('mysql','sys','performance_schema','information_schema')"
 
 NAME_RE    = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 DB_USER_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
 MEMORY_RE  = re.compile(r"[1-9][0-9]{0,4}[MG]")
+DB_RE      = re.compile(r"[A-Za-z0-9_$-]{1,64}")
+GTID_RE    = re.compile(r"[0-9A-Fa-f:, -]*")
 TIME_RE    = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 RESERVED_DB_USERS = {"root", "mysql", CLONE_USER}
 
@@ -53,6 +59,7 @@ RESERVED_DB_USERS = {"root", "mysql", CLONE_USER}
 SCHEMA_PRIVS = ("SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, "
                 "CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, "
                 "CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER")
+LIVE_PRIVS = "SELECT, EXECUTE, SHOW VIEW"
 
 
 class InstanceError(Exception):
@@ -62,24 +69,33 @@ class InstanceError(Exception):
         self.code = code
 
 
-# ── .env (same rules as env_loader.sh, single-line values only) ───────────────
+# ── .env (same rules as env_loader.sh) ────────────────────────────────────────
 def env_value(key, default=""):
     try:
         text = (SCRIPT_DIR / ".env").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return os.environ.get(key, default)
-    found = None
-    for line in text.splitlines():
-        m = re.match(r"\s*(?:export\s+)?" + re.escape(key) + r"=(.*)$", line)
-        if m:
-            found = m.group(1)
+    found, lines = None, iter(text.splitlines())
+    for line in lines:
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not m:
+            continue
+        val, quote = m.group(2), m.group(2)[:1]
+        if quote in ("'", '"') and quote:
+            val = val[1:]
+            while quote not in val:                 # the value goes on over several lines
+                more = next(lines, None)
+                if more is None:
+                    break
+                val += "\n" + more
+            val = val[:val.rindex(quote)] if quote in val else val
+        else:
+            quote, val = "", re.split(r"\s#", val, maxsplit=1)[0].rstrip()
+        if m.group(1) == key:
+            found = (quote, val)
     if found is None:
         return os.environ.get(key, default)
-    quote = found[:1]
-    if quote in ("'", '"') and quote in found[1:]:
-        val = found[1:found.rindex(quote)]
-    else:
-        quote, val = "", re.split(r"\s#", found, maxsplit=1)[0].rstrip()
+    quote, val = found
     if quote != "'":
         for esc in ('\\$', '\\"', '\\`', '\\\\'):
             val = val.replace(esc, esc[1])
@@ -312,11 +328,30 @@ def check_memory(value):
     return value
 
 
+EVERY_HOURS = (1, 2, 3, 4, 6, 8, 12)     # divide a day evenly, so the times never drift
+
+
+def check_live(dbs):
+    """Production databases a live instance follows, or None for a normal instance."""
+    if dbs is None:
+        return None
+    if not isinstance(dbs, list) or not dbs or not all(isinstance(d, str) and DB_RE.fullmatch(d) for d in dbs):
+        raise InstanceError("Tick at least one database for the live copy")
+    return sorted(set(dbs))
+
+
 def check_schedule(s):
-    if not isinstance(s, dict) or s.get("type") not in ("manual", "daily", "weekly"):
-        raise InstanceError("Schedule must be manual, daily or weekly")
+    if not isinstance(s, dict) or s.get("type") not in ("manual", "hours", "daily", "weekly"):
+        raise InstanceError("Schedule must be manual, hours, daily or weekly")
     if s["type"] == "manual":
         return {"type": "manual"}
+    if s["type"] == "hours":
+        every, minute = s.get("every"), s.get("minute", 0)
+        if isinstance(every, bool) or every not in EVERY_HOURS:
+            raise InstanceError(f"Hours between copies must be one of {', '.join(map(str, EVERY_HOURS))}")
+        if isinstance(minute, bool) or not isinstance(minute, int) or not 0 <= minute <= 59:
+            raise InstanceError("Minutes past the hour must be 0 to 59")
+        return {"type": "hours", "every": int(every), "minute": minute}
     if not isinstance(s.get("time"), str) or not TIME_RE.fullmatch(s["time"]):
         raise InstanceError("Schedule time must look like 02:30")
     out = {"type": s["type"], "time": s["time"]}
@@ -327,7 +362,7 @@ def check_schedule(s):
     return out
 
 
-def create(name, port, label="", db_user="", db_password="", memory="512M", schedule=None):
+def create(name, port, label="", db_user="", db_password="", memory="512M", schedule=None, live=None):
     """Register an instance and start building it. Returns the password to show once."""
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise InstanceError("Name must be 1-31 lowercase letters, digits or dashes")
@@ -339,6 +374,7 @@ def create(name, port, label="", db_user="", db_password="", memory="512M", sche
     password = check_password(db_password) if db_password else secrets.token_urlsafe(12)
     check_memory(memory)
     schedule = check_schedule(schedule or {"type": "manual"})
+    live = check_live(live)
     with edit_json(REGISTRY, {}) as reg:
         if name in reg:
             raise InstanceError(f"Instance '{name}' already exists", 409)
@@ -349,8 +385,8 @@ def create(name, port, label="", db_user="", db_password="", memory="512M", sche
         reg[name] = {"port": port, "label": label.strip()[:80], "db_user": db_user,
                      "db_hash": password_hash(password), "memory": memory, "schedule": schedule,
                      "schedule_set": time.time(), "disabled_by": None,
-                     "created": time.time(), "last_refresh": None, "ready": False}
-    start_refresh(name, "create")
+                     "created": time.time(), "last_refresh": None, "ready": False, "live": None}
+    start_refresh(name, "create", live)
     return password
 
 
@@ -379,19 +415,24 @@ def mirror_image():
     return out.split("|", 1)[1]
 
 
-def _config_tar():
-    data = (SCRIPT_DIR / "mysql" / "my.cnf").read_bytes().replace(b"\r\n", b"\n")
+def _config_tar(inst, public):
+    files = {"custom.cnf": (SCRIPT_DIR / "mysql" / "my.cnf").read_bytes().replace(b"\r\n", b"\n")}
+    if inst.get("live"):
+        files["live.cnf"] = live_config(inst, public).encode()
+        for key, pem in source()["pem"].items():
+            files[f"source-{key}.pem"] = pem.encode()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        info = tarfile.TarInfo("custom.cnf")
-        info.size, info.mode = len(data), 0o644      # MySQL ignores world-writable config
-        tar.addfile(info, io.BytesIO(data))
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644      # MySQL ignores world-writable config
+            tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
 def remove_containers(name):
     """Remove our containers (never the volume). Refuses anything we did not create."""
-    for cont in (container(name), staging(name), f"{container(name)}_build"):
+    for cont in (container(name), staging(name), f"{container(name)}_build", f"{container(name)}_dump"):
         code, label = docker("inspect", "-f", '{{index .Config.Labels "%s"}}' % LABEL, cont, check=False)
         if code != 0:
             continue
@@ -401,14 +442,20 @@ def remove_containers(name):
         docker("rm", cont)
 
 
-def build_container(name, inst, image, start=True, public=True):
-    """Put a fresh container around the instance's volume, replacing any it has."""
+def ensure_network():
     if docker("network", "inspect", NETWORK, check=False)[0] != 0:
         docker("network", "create", NETWORK)
+
+
+def build_container(name, inst, image, start=True, public=True):
+    """Put a fresh container around the instance's volume, replacing any it has."""
+    ensure_network()
     remove_containers(name)
     target, build = container(name) if public else staging(name), f"{container(name)}_build"
     access = (["--restart", "unless-stopped", "-p", f"0.0.0.0:{inst['port']}:3306"] if public
               else ["--restart", "no"])
+    # A volume that was live still knows its source; only _follow() may start replication there
+    quiet = [] if public and inst.get("live") else ["--skip-replica-start=ON"]
     try:
         subprocess.run(
             ["docker", "create", "--name", build, "--label", f"{LABEL}={name}", "--network", NETWORK, *access,
@@ -418,10 +465,10 @@ def build_container(name, inst, image, start=True, public=True):
              f"--innodb-buffer-pool-size={inst['memory']}",
              # Unlike the mirror, users' edits here cannot be re-synced: keep crash safety
              "--innodb-doublewrite=ON", "--innodb-flush-log-at-trx-commit=1",
-             "--loose-innodb-redo-log-capacity=512M", "--partial-revokes=ON"],
+             "--loose-innodb-redo-log-capacity=512M", "--partial-revokes=ON", *quiet],
             check=True, capture_output=True, timeout=120,
             env={**os.environ, "MYSQL_ROOT_PASSWORD": root_env()["MYSQL_PWD"]})
-        docker("cp", "-", f"{build}:/etc/mysql/conf.d/", data=_config_tar())
+        docker("cp", "-", f"{build}:/etc/mysql/conf.d/", data=_config_tar(inst, public))
         # It gets its real name only when complete, so a half-built one is never used
         docker("rename", build, target)
     except subprocess.CalledProcessError as e:
@@ -446,14 +493,15 @@ def apply_account(cont, inst):
     Locked rather than dropped: views and routines still need their definer accounts.
     """
     user = inst["db_user"]
+    privs = LIVE_PRIVS if inst.get("live") else SCHEMA_PRIVS
     out = [f"DROP USER IF EXISTS '{CLONE_USER}'@'%';", f"DROP USER IF EXISTS {q(user)}@'%';"]
     for u, h in sql(cont, "SELECT user, host FROM mysql.user;"):
         if u.startswith("mysql.") or (u, h) in (("root", "localhost"), (user, "%"), (CLONE_USER, "%")):
             continue
         out.append(f"ALTER USER {q(u)}@{q(h)} ACCOUNT LOCK;")
     out += [f"CREATE USER {q(user)}@'%' IDENTIFIED WITH mysql_native_password AS '{inst['db_hash']}';",
-            f"GRANT {SCHEMA_PRIVS}, PROCESS, SHOW DATABASES ON *.* TO {q(user)}@'%';",
-            f"REVOKE {SCHEMA_PRIVS} ON mysql.* FROM {q(user)}@'%';"]
+            f"GRANT {privs}, PROCESS, SHOW DATABASES ON *.* TO {q(user)}@'%';",
+            f"REVOKE {privs} ON mysql.* FROM {q(user)}@'%';"]
     sql(cont, "\n".join(out))
 
 
@@ -487,8 +535,15 @@ def set_password(name, password=""):
         if not is_running(name):
             raise InstanceError("Enable the instance first", 409)
         hashed = password_hash(password)
-        sql(container(name), f"ALTER USER {q(inst['db_user'])}@'%' "
-                             f"IDENTIFIED WITH mysql_native_password AS '{hashed}';")
+        try:
+            # super_read_only stops even root; read_only stays on, so users still cannot write
+            if inst.get("live"):
+                sql(container(name), "SET GLOBAL super_read_only = OFF;")
+            sql(container(name), f"ALTER USER {q(inst['db_user'])}@'%' "
+                                 f"IDENTIFIED WITH mysql_native_password AS '{hashed}';")
+        finally:
+            if inst.get("live"):
+                sql(container(name), "SET GLOBAL super_read_only = ON;")
         update(name, db_hash=hashed)
     return password
 
@@ -519,6 +574,13 @@ def edit(name, label=None, port=None, memory=None):
             update(name, port=old["port"], memory=old["memory"])
             build_container(name, old, image, start=start)
             raise InstanceError(f"The old settings were restored. {e}", getattr(e, "code", 500))
+
+
+def set_live(name, dbs, trigger):
+    """Switch between live and normal, or follow other databases. Erases the instance."""
+    dbs = check_live(dbs)
+    if dbs != get(name).get("live"):
+        start_refresh(name, trigger, dbs)
 
 
 def set_schedule(name, schedule):
@@ -583,10 +645,14 @@ def cancel_refresh(name):
         cancel_flag(name).touch()
 
 
-def start_refresh(name, trigger):
+def start_refresh(name, trigger, live=...):
+    """live: the databases to follow from now on, None for a normal instance, ... for no change."""
     with operation(name):
-        if get(name)["disabled_by"]:
+        inst = get(name)
+        if inst["disabled_by"]:
             raise InstanceError("Enable the instance first", 409)
+        # The registry's "live" describes the data that is there now; this is what comes next
+        update(name, next_live=inst.get("live") if live is ... else live)
         cancel_flag(name).unlink(missing_ok=True)
         write_json(JOBS_DIR / f"{name}.json", {
             "status": "running", "phase": "starting", "trigger": trigger, "can_cancel": True,
@@ -600,8 +666,9 @@ def start_refresh(name, trigger):
 
 
 def refresh(name, trigger="manual"):
-    """Worker: replace the instance's data with the mirror's. Runs in its own process."""
+    """Worker: replace the instance's data with a new copy. Runs in its own process."""
     started = time.time()
+    live = get(name).get("next_live", get(name).get("live"))
     path = JOBS_DIR / f"{name}.json"
 
     def phase(text, **extra):
@@ -611,6 +678,8 @@ def refresh(name, trigger="manual"):
                           "started": started, "updated": time.time(), **extra})
 
     def finish(status, **extra):
+        with edit_json(REGISTRY, {}) as reg:
+            reg.get(name, {}).pop("next_live", None)
         write_json(path, {"status": status, "trigger": trigger, "started": started,
                           "updated": time.time(), "finished": time.time(), **extra})
 
@@ -631,19 +700,20 @@ def refresh(name, trigger="manual"):
 
     with file_lock(job_lock(name)):
         try:
-            phase("waiting for the mirror", can_cancel=True)
+            phase("starting" if live else "waiting for the mirror", can_cancel=True)
             while True:
                 why = cancelled()
                 if why:
                     break
-                with file_lock(sync_lock_path(), wait=False) as got:     # never during a sync
+                # Never during a sync; a live copy does not use the mirror
+                with contextlib.nullcontext(True) if live else file_lock(sync_lock_path(), wait=False) as got:
                     if got:
                         with file_lock(f"{cancel_flag(name)}.lock"):
                             why = cancelled()
                             if not why:
                                 phase("checking")
                         if not why:
-                            _refresh(name, get(name), phase)
+                            (_build_live if live else _refresh)(name, {**get(name), "live": live}, phase)
                         break
                 time.sleep(2)
             if why:
@@ -733,7 +803,7 @@ def _fill(name, inst, cont, size, phase):
             CREATE USER '{CLONE_USER}'@'%' IDENTIFIED WITH mysql_native_password BY '{secret}';
             GRANT BACKUP_ADMIN ON *.* TO '{CLONE_USER}'@'%';""")
         phase("copying", percent=0)
-        update(name, ready=False)                   # CLONE starts by dropping the old data
+        update(name, ready=False, live=None)        # CLONE starts by dropping the old data
         _clone(cont, secret, phase)
     finally:
         # Must not hide why the copy failed. A leftover user has a random password
@@ -828,6 +898,330 @@ def _copy_other_engines(cont, phase):
         sql(MIRROR, f"SET GLOBAL max_execution_time = {int(limit)};")
 
 
+# ── Live copies: follow production with MySQL replication ─────────────────────
+def source():
+    """How to reach production: the same PROD_DB_* settings sync.sh uses."""
+    pem = {}
+    for key in ("CA", "CERT", "KEY"):
+        val = env_value(f"PROD_DB_SSL_{key}")
+        if val and "-----BEGIN " not in val:
+            try:
+                val = (SCRIPT_DIR / val).read_text(encoding="utf-8")
+            except OSError:
+                raise InstanceError(f"PROD_DB_SSL_{key} is neither PEM text nor a readable file", 500)
+        if val:
+            # MySQL's auto-generated files end with a null byte
+            pem[key.lower()] = val.replace("\\n", "\n").strip(" \t\r\n\0") + "\n"
+    src = {k: env_value(f"PROD_DB_{k.upper()}") for k in ("host", "port", "user", "pass")}
+    if not (src["host"] and src["user"] and src["pass"]):
+        raise InstanceError("PROD_DB_HOST, PROD_DB_USER and PROD_DB_PASS must be set in .env", 500)
+    return {**src, "port": int(src["port"] or 3306), "pem": pem,
+            "ssl_mode": env_value("PROD_DB_SSL_MODE") or ("VERIFY_CA" if pem else "")}
+
+
+def live_config(inst, public):
+    lines = ["[mysqld]", f"server-id = {inst['server_id']}", "gtid-mode = ON", "enforce-gtid-consistency = ON",
+             "relay-log = relay", "relay-log-recovery = ON",
+             # Statements about routines and events ignore the table filter below. In databases that are
+             # not followed they fail harmlessly: unknown database, routine or event missing / exists
+             "replica-skip-errors = 1049,1304,1305,1537,1539"]
+    # The table filter, unlike replicate-do-db, does not depend on the session's current database.
+    # It also keeps production's accounts out, because those live in mysql.*
+    lines += ["replicate-wild-do-table = " + db.replace("_", "\\\\_") + ".%" for db in inst["live"]]
+    if public:
+        lines.append("super-read-only = ON")
+    return "\n".join(lines) + "\n"
+
+
+# Runs in a throwaway container; secrets arrive as environment variables, never as arguments
+CLIENT = r"""
+set -o pipefail; umask 077
+o=(--host="$ERP_HOST" --port="$ERP_PORT" --user="$ERP_USER" --default-character-set=utf8mb4 --get-server-public-key)
+[ -n "$ERP_SSL_MODE" ] && o+=(--ssl-mode="$ERP_SSL_MODE")
+for k in ca cert key; do v="ERP_PEM_$k"; [ -n "${!v}" ] && printf '%s' "${!v}" > "/tmp/$k.pem" && o+=("--ssl-$k=/tmp/$k.pem"); done
+query() { mysql "${o[@]}" --connect-timeout=10 --batch --skip-column-names "$@"; }
+gtid()  { query --raw -e "SELECT CONCAT('-- GTID ', REPLACE(@@GLOBAL.gtid_executed, '\n', ''))"; }
+"""
+# Prints production's position just before and just after the dump's snapshot was taken
+DUMP = CLIENT + r"""
+gtid || exit 1
+mysqldump "${o[@]}" "$@" | {
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    case "$line" in '-- Current Database: '*) gtid || exit 1; break ;; esac
+  done
+  cat
+}
+"""
+
+
+def _source_cmd(image, script, *args, cont=None, label=None):
+    src = source()
+    ensure_network()
+    env = {"MYSQL_PWD": src["pass"], "ERP_HOST": src["host"], "ERP_PORT": str(src["port"]), "ERP_USER": src["user"],
+           "ERP_SSL_MODE": src["ssl_mode"], **{f"ERP_PEM_{k}": v for k, v in src["pem"].items()}}
+    named = ["--name", cont, "--label", f"{LABEL}={label}"] if cont else []
+    # No log driver: Docker would otherwise keep a copy of the whole dump on disk
+    return (["docker", "run", "--rm", "-i", "--log-driver", "none", *named, "--network", NETWORK, *(a for k in env for a in ("-e", k)),
+             "--entrypoint", "bash", image, "-c", script, "client", *args], {**os.environ, **env})
+
+
+def source_sql(image, statements, timeout=60):
+    cmd, env = _source_cmd(image, CLIENT + "query")
+    try:
+        r = subprocess.run(cmd, input=statements.encode(), capture_output=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise InstanceError(f"Production did not answer within {timeout}s", 504)
+    if r.returncode != 0:
+        raise InstanceError(f"Production: {mysql_error(r.stderr)}", 502)
+    return [l.split("\t") for l in r.stdout.decode("utf-8", "replace").splitlines()]
+
+
+def source_databases():
+    """Databases on production that a live copy can follow."""
+    rows = source_sql(mirror_image(), f"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
+                                      f"WHERE SCHEMA_NAME NOT IN {SYSTEM_DBS} ORDER BY 1;")
+    return [db for db, in rows if DB_RE.fullmatch(db)]
+
+
+def _check_source(image, dbs):
+    """Stop before anything is erased if production cannot be followed. Returns the data size."""
+    version, *settings = source_sql(image, "SELECT @@version, @@log_bin, @@binlog_format, @@binlog_row_image, "
+                                           "@@gtid_mode;")[0]
+    if not version.startswith(("5.7.", "8.0.")):
+        raise InstanceError(f"Live copies need production on MySQL 5.7 or 8.0; it runs {version}")
+    wanted = (("log_bin", "1"), ("binlog_format", "ROW"), ("binlog_row_image", "FULL"), ("gtid_mode", "ON"))
+    wrong = [f"{k} must be {'ON' if v == '1' else v}" for (k, v), got in zip(wanted, settings) if got.upper() != v]
+    if wrong:
+        raise InstanceError(f"Production is not set up for live copies: {', '.join(wrong)}. Nothing was changed.")
+    try:
+        source_sql(image, "SHOW SLAVE HOSTS;")      # needs the same right as replication itself
+    except InstanceError as e:
+        if "denied" not in str(e):
+            raise
+        raise InstanceError(f"The production login '{source()['user']}' may not replicate. Ask the database "
+                            "administrator to grant it REPLICATION SLAVE. Nothing was changed.")
+    found = dict(source_sql(image, f"""
+        SELECT s.SCHEMA_NAME, IFNULL(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0)
+        FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME
+        WHERE s.SCHEMA_NAME IN ({', '.join(map(q, dbs))}) GROUP BY 1;"""))
+    missing = [d for d in dbs if d not in found]
+    if missing:
+        raise InstanceError(f"Not found on production: {', '.join(missing)}. Nothing was changed.")
+    return sum(map(int, found.values()))
+
+
+def _build_live(name, inst, phase):
+    image = usable_image(inst)
+    cont = staging(name)
+    phase("checking production")
+    size = _check_source(image, inst["live"])
+    used, free = docker("run", "--rm", "--label", f"{LABEL}={name}", "-v", f"{volume(name)}:/v", "--entrypoint", "sh",
+                        image, "-c", "du -sk /v | cut -f1; df -Pk /v | awk 'NR==2 {print $4}'", timeout=300).split()
+    if (int(used) + int(free)) * 1024 < size * 1.15:
+        raise InstanceError(f"Not enough disk space: the copy needs about {size * 1.15 / 1024**3:.1f} GB. "
+                            "Nothing was changed.")
+    try:
+        phase("closing the port")
+        inst["server_id"] = secrets.randbelow(2**32 - 2**20) + 2**20       # must be unique among all replicas
+        update(name, ready=False, live=inst["live"], server_id=inst["server_id"])
+        remove_containers(name)
+        docker("volume", "rm", volume(name))
+        build_container(name, inst, image, public=False)
+        wait_ready(cont)
+        before, after = _load_dump(name, inst["live"], image, size, phase)
+        _load_views(cont, inst["live"], image)
+        phase("setting up the login")
+        _add_definers(cont)
+        apply_account(cont, inst)
+        phase("catching up with production")
+        _follow(cont, before, after)
+        update(name, ready=True, image=image, last_refresh=time.time())
+    except Exception:
+        with contextlib.suppress(Exception):
+            _stop_dump(None, f"{container(name)}_dump")
+            docker("stop", "-t", "60", cont, timeout=90)
+        raise
+    phase("opening the port")
+    build_container(name, inst, image)
+    wait_ready(container(name))
+
+
+def _in(dbs):
+    return f"({', '.join(map(q, dbs))})"
+
+
+def _stop_dump(proc, cont):
+    """Client first: Docker cannot stop a container while its unread output fills the pipe."""
+    if proc:
+        proc.kill()
+    docker("rm", "-f", cont, check=False)
+
+
+def _load_dump(name, dbs, image, size, phase):
+    """Copy the tables. Returns production's position before and after the snapshot was taken."""
+    phase("copying", percent=0)
+    cont, dump_cont = staging(name), f"{container(name)}_dump"
+    views = source_sql(image, f"SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS "
+                              f"WHERE TABLE_SCHEMA IN {_in(dbs)};")
+    cmd, env = _source_cmd(
+        image, DUMP, "--single-transaction", "--quick", "--skip-lock-tables", "--no-tablespaces",
+        "--set-gtid-purged=OFF", "--hex-blob", "--max-allowed-packet=1G", "--routines", "--events", "--triggers",
+        *(f"--ignore-table={d}.{v}" for d, v in views), "--databases", *dbs, cont=dump_cont, label=name)
+    # The snapshot has an exact position only if nothing was committed around it. Taking a global
+    # lock would guarantee that but can freeze production, so look for a quiet moment instead.
+    for attempt in range(10):
+        dump = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        head, marks = [], []
+        while len(marks) < 2:
+            line = dump.stdout.readline()
+            if not line:
+                raise InstanceError(f"Production: {mysql_error(dump.stderr.read())}", 502)
+            head.append(line)
+            if line.startswith(b"-- GTID "):
+                marks.append(line[8:].decode().strip())
+        if marks[0] == marks[1] or attempt == 9:
+            break
+        _stop_dump(dump, dump_cont)
+        dump.communicate()
+    if marks[0] != marks[1]:
+        # Repeating the overlap is safe for rows with a key; without one it would duplicate them
+        bare = source_sql(image, f"""
+            SELECT CONCAT(t.TABLE_SCHEMA, '.', t.TABLE_NAME) FROM information_schema.TABLES t
+            WHERE t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA IN {_in(dbs)} AND NOT EXISTS (
+              SELECT 1 FROM information_schema.TABLE_CONSTRAINTS c WHERE c.CONSTRAINT_TYPE = 'PRIMARY KEY'
+                AND c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME) ORDER BY 1;""")
+        if bare:
+            _stop_dump(dump, dump_cont)
+            raise InstanceError(f"Production was too busy for an exact copy, which {len(bare)} table(s) without a "
+                                f"primary key need (for example {bare[0][0]}). Try again at a quieter time.")
+
+    load_ = subprocess.Popen(_mysql_cmd(cont, "--max-allowed-packet=1G"), stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=root_env())
+    moved, stalled = [time.time()], threading.Event()
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(5):
+            if time.time() - moved[0] > STALLED_AFTER:
+                stalled.set()
+                load_.kill()
+                _stop_dump(dump, dump_cont)
+                return
+    threading.Thread(target=watch, daemon=True).start()
+    copied, shown, tail = 0, time.time(), b""
+    try:
+        chunk = b"".join(head)
+        while chunk:
+            load_.stdin.write(chunk)
+            moved[0], copied, tail = time.time(), copied + len(chunk), (tail + chunk)[-200:]
+            if time.time() - shown > 2:
+                shown = time.time()
+                phase("copying", percent=min(99, int(copied * 100 / max(size, 1))))
+            chunk = dump.stdout.read1(1 << 20)
+        load_.stdin.close()
+    except (BrokenPipeError, OSError):
+        _stop_dump(dump, dump_cont)         # the loader died; its message is below
+    finally:
+        failed = load_.wait()
+        done.set()
+    dump.stdout.close()
+    dump_err = dump.stderr.read()
+    if stalled.is_set():
+        raise InstanceError(f"The copy stopped making progress for {STALLED_AFTER // 60} minutes and was aborted")
+    if failed:
+        raise InstanceError(f"Could not load the copy: {mysql_error(load_.stderr.read())}")
+    if dump.wait() != 0 or b"-- Dump completed" not in tail:
+        raise InstanceError(f"Production: {mysql_error(dump_err)}", 502)
+    if not all(GTID_RE.fullmatch(m) for m in marks):
+        raise InstanceError("Production returned an unexpected replication position", 502)
+    return marks
+
+
+def _load_views(cont, dbs, image):
+    """Views come last and separately: one that uses a database we do not follow must not stop the copy."""
+    cmd, env = _source_cmd(image, CLIENT + r"""
+        mapfile -t v < <(query -e "SELECT CONCAT(TABLE_SCHEMA, ' ', TABLE_NAME) FROM information_schema.VIEWS WHERE TABLE_SCHEMA IN ($1)")
+        for db in $2; do
+          names=(); for x in "${v[@]}"; do [ "${x%% *}" = "$db" ] && names+=("${x#* }"); done
+          [ ${#names[@]} -eq 0 ] || mysqldump "${o[@]}" --force --no-data --skip-triggers --skip-lock-tables \
+            --no-tablespaces --set-gtid-purged=OFF "$db" "${names[@]}" | sed "1i USE \`$db\`;"
+        done""", ", ".join(map(q, dbs)), " ".join(dbs))
+    dump = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=600)
+    load_ = subprocess.run(_mysql_cmd(cont, "--force"), input=dump.stdout, capture_output=True, env=root_env(), timeout=600)
+    if b"ERROR " in load_.stderr:
+        # mysqldump first creates a stand-in ("select 1 AS ...") that must not pass for the real view
+        rows = sql(cont, f"SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS "
+                         f"WHERE TABLE_SCHEMA IN {_in(dbs)} AND VIEW_DEFINITION NOT LIKE '% from %';")
+        for db, view in rows:
+            sql(cont, f"DROP VIEW {ident(db)}.{ident(view)};")
+            print(f"  view {db}.{view} skipped: it needs something outside the followed databases", flush=True)
+
+
+def _add_definers(cont):
+    """Views and routines run as the account that made them, which is not copied. Add locked, read-only ones."""
+    rows = sql(cont, f"""
+        SELECT DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN {SYSTEM_DBS}
+        UNION SELECT DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN {SYSTEM_DBS};""")
+    for definer, in rows:
+        user, host = definer.rsplit("@", 1)
+        if user.startswith("mysql.") or (user, host) == ("root", "localhost"):
+            continue
+        who = f"{q(user)}@{q(host)}"
+        sql(cont, f"CREATE USER IF NOT EXISTS {who} IDENTIFIED BY '{secrets.token_hex(24)}' ACCOUNT LOCK;"
+                  f"GRANT {LIVE_PRIVS} ON *.* TO {who};")
+
+
+def _follow(cont, before, after):
+    src = source()
+    opts = [f"SOURCE_HOST={q(src['host'])}", f"SOURCE_PORT={src['port']}", f"SOURCE_USER={q(src['user'])}",
+            f"SOURCE_PASSWORD={q(src['pass'])}", "SOURCE_AUTO_POSITION=1", "GET_SOURCE_PUBLIC_KEY=1",
+            "SOURCE_CONNECT_RETRY=10", "SOURCE_RETRY_COUNT=0"]              # 0 = never give up
+    if src["ssl_mode"] and src["ssl_mode"] != "DISABLED":
+        opts += ["SOURCE_SSL=1", f"SOURCE_SSL_VERIFY_SERVER_CERT={int(src['ssl_mode'] == 'VERIFY_IDENTITY')}"]
+        opts += [f"SOURCE_SSL_{k.upper()}='/etc/mysql/conf.d/source-{k}.pem'" for k in src["pem"]]
+    sql(cont, f"SET GLOBAL gtid_purged = '{before}'; CHANGE REPLICATION SOURCE TO {', '.join(opts)};")
+    if before != after:
+        # The snapshot already holds some of these changes: replay them without complaining
+        print("  production changed while the copy started; replaying the overlap", flush=True)
+        sql(cont, f"SET GLOBAL replica_exec_mode = 'IDEMPOTENT'; START REPLICA UNTIL SQL_AFTER_GTIDS = '{after}';")
+        end = time.time() + STALLED_AFTER
+        while sql(cont, f"SELECT WAIT_FOR_EXECUTED_GTID_SET('{after}', 5);", timeout=30)[0][0] != "0":
+            error = replica_status(cont)["error"]
+            if error or time.time() > end:
+                raise InstanceError(error or "The live copy did not catch up with production in time")
+        sql(cont, "STOP REPLICA; SET GLOBAL replica_exec_mode = 'STRICT';")
+    sql(cont, "START REPLICA;")
+    end = time.time() + 60
+    while True:
+        status = replica_status(cont)
+        if status["lag"] is not None:
+            return
+        if time.time() > end or status["stopped"]:
+            raise InstanceError(status["error"] or "The live copy could not connect to production")
+        time.sleep(1)
+
+
+def replica_status(cont, timeout=60):
+    """lag in seconds (None = not following right now), and why."""
+    try:
+        r = subprocess.run(_mysql_cmd(cont, "--column-names"), input=b"SHOW REPLICA STATUS\\G", capture_output=True,
+                           timeout=timeout, env=root_env())
+    except subprocess.TimeoutExpired:
+        raise InstanceError(f"MySQL in {cont} did not answer within {timeout}s", 504)
+    if r.returncode != 0:
+        raise InstanceError(f"MySQL error in {cont}: {mysql_error(r.stderr)}", 500)
+    s = dict(re.findall(r"^\s*(\w+): ?(.*)$", r.stdout.decode("utf-8", "replace"), re.M))
+    error = s.get("Last_IO_Error") or s.get("Last_SQL_Error") or ""
+    if s.get("Last_SQL_Error"):                     # that one only says "see the worker table"
+        rows = sql(cont, "SELECT LAST_ERROR_MESSAGE FROM performance_schema.replication_applier_status_by_worker "
+                         "WHERE LAST_ERROR_NUMBER <> 0 LIMIT 1;", timeout)
+        error = rows[0][0] if rows else error
+    lag = s.get("Seconds_Behind_Source", "NULL")
+    return {"lag": int(lag) if lag.isdigit() else None, "error": error[:400],
+            "stopped": "No" in (s.get("Replica_IO_Running", "No"), s.get("Replica_SQL_Running", "No"))}
+
+
 # ── Schedule ──────────────────────────────────────────────────────────────────
 MISSED_AFTER = 3600     # never wipe an instance hours late because the server was off
 
@@ -836,6 +1230,10 @@ def last_due(schedule, now):
     """Most recent moment this schedule should have fired, or None."""
     if schedule["type"] == "manual":
         return None
+    if schedule["type"] == "hours":
+        due = now.replace(minute=schedule["minute"], second=0, microsecond=0)
+        due -= datetime.timedelta(hours=due > now)
+        return due - datetime.timedelta(hours=due.hour % schedule["every"])
     h, m = map(int, schedule["time"].split(":"))
     due = now.replace(hour=h, minute=m, second=0, microsecond=0)
     if schedule["type"] == "weekly":
@@ -848,7 +1246,7 @@ def run_due(now=None):
     now = now or datetime.datetime.now()
     for name, inst in load().items():
         due = last_due(inst["schedule"], now)
-        if not due or inst["disabled_by"]:
+        if not due or inst["disabled_by"] or inst.get("live"):
             continue
         ts = due.timestamp()
         if ts <= max(inst.get("last_auto") or 0, inst["schedule_set"]) or now.timestamp() - ts > MISSED_AFTER:
