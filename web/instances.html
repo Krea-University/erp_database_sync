@@ -5,72 +5,61 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SQL Instances - Krea Onererp</title>
 <link rel="icon" type="image/x-icon" href="https://cdn.krea.edu.in/favicon.ico">
+<link rel="stylesheet" href="/static/krea.css">
 <style>
-:root {
-  color-scheme: dark;
-  --bg:#0d1117; --surface:#161b22; --surface-2:#21262d; --border:#30363d;
-  --text:#c9d1d9; --strong:#e6edf3; --muted:#8b949e; --blue:#58a6ff; --green:#3fb950; --red:#f85149; --yellow:#e3b341;
-}
-* { box-sizing:border-box; margin:0; }
-[hidden] { display:none !important; }
-body { background:var(--bg); color:var(--text); font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; }
-.nav { border-bottom:1px solid var(--border); padding:.8rem 2rem; display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
-.nav h1 { font-size:1rem; color:var(--strong); }
 .row { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap; }
-main { max-width:1200px; margin:0 auto; padding:1.75rem 2rem; }
-.panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; margin-bottom:1.5rem; }
-.panel > header { display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:.8rem 1.25rem; border-bottom:1px solid var(--border); }
-h2 { font-size:.95rem; color:var(--strong); }
+.panel { background:var(--surface); border:1px solid var(--border); border-radius:var(--r); margin-bottom:1.5rem; }
+.panel > header { display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:1rem 1.25rem; border-bottom:1px solid var(--border); }
+h2 { font-size:1.15rem; font-weight:600; color:var(--blue); }
 .inst { padding:1.1rem 1.25rem; display:grid; grid-template-columns:minmax(190px,1.2fr) minmax(210px,1.3fr) minmax(210px,1.2fr) auto; gap:1rem 1.5rem; align-items:start; }
 .inst + .inst, .user + .user { border-top:1px solid var(--border); }
 .inst h3 { font-size:1rem; color:var(--strong); overflow-wrap:anywhere; }
-.inst .acts { display:flex; gap:.5rem; justify-content:flex-end; flex-wrap:wrap; max-width:270px; }
+.inst .acts { display:flex; gap:.5rem; justify-content:flex-end; flex-wrap:wrap; max-width:310px; }
 .user { padding:.8rem 1.25rem; display:flex; justify-content:space-between; align-items:center; gap:1rem; flex-wrap:wrap; }
 .sub { color:var(--muted); font-size:.82rem; overflow-wrap:anywhere; }
-.mono { font-family:Consolas,'SFMono-Regular',monospace; font-size:.85rem; }
+.mono { font-size:.85rem; }
 .err { color:var(--red); font-size:.85rem; overflow-wrap:anywhere; }
 .empty { padding:2.5rem 1.25rem; text-align:center; color:var(--muted); }
 .st { font-size:.85rem; font-weight:600; }
 .st::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:currentColor; margin-right:.45rem; }
 .on { color:var(--green); } .off { color:var(--muted); } .busy { color:var(--blue); } .bad { color:var(--red); }
 progress { width:100%; height:6px; accent-color:var(--blue); }
-button, .btn { font-family:inherit; font-size:.82rem; font-weight:600; line-height:1; padding:.55rem .85rem; border-radius:6px; border:1px solid var(--border); background:var(--surface-2); color:var(--text); cursor:pointer; text-decoration:none; white-space:nowrap; }
-button:hover:not(:disabled), .btn:hover { border-color:var(--muted); }
-button:disabled { opacity:.45; cursor:not-allowed; }
-button.pri { background:#1f6feb; border-color:#388bfd; color:#fff; }
-button.go { background:#1a7f37; border-color:#238636; color:#fff; }
-button.dan { color:var(--red); border-color:rgba(248,81,73,.4); }
-:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
 label { display:block; font-size:.82rem; font-weight:600; margin-top:.9rem; }
 label.check { font-weight:400; margin-top:.4rem; display:flex; gap:.5rem; align-items:center; }
-input:not([type=checkbox]), select { display:block; width:100%; margin-top:.3rem; padding:.55rem .7rem; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text); font:inherit; }
+input:not([type=checkbox]), select { display:block; width:100%; margin-top:.3rem; padding:.55rem .7rem; background:var(--surface); border:1px solid #8c98a4; border-radius:var(--r-sm); color:var(--text); font:inherit; }
 .hint { font-weight:400; color:var(--muted); font-size:.78rem; }
-.login { max-width:360px; margin:10vh auto; padding:1.75rem; }
-dialog { margin:auto; width:min(460px,calc(100vw - 2rem)); max-height:90vh; overflow:auto; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; padding:1.5rem; }
-dialog::backdrop { background:rgba(0,0,0,.6); }
+.login { max-width:400px; margin:0 auto 1.5rem; padding:1.75rem; }
+dialog { margin:auto; width:min(460px,calc(100vw - 2rem)); max-height:90vh; overflow:auto; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:var(--r); padding:1.5rem; }
+dialog::backdrop { background:rgba(1,21,48,.6); }
 dialog p { margin-top:.7rem; }
 .foot { display:flex; justify-content:flex-end; gap:.6rem; margin-top:1.4rem; }
 .secret { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:.8rem; margin-top:.8rem; user-select:all; white-space:pre-wrap; overflow-wrap:anywhere; }
-#note { position:fixed; bottom:1.25rem; left:50%; transform:translateX(-50%); max-width:calc(100vw - 2rem); background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:.7rem 1.1rem; }
-#note.err { border-color:var(--red); }
+#note { position:fixed; bottom:1.25rem; left:50%; transform:translateX(-50%); max-width:calc(100vw - 2rem); background:var(--navy); color:#fff; border-radius:var(--r-sm); padding:.7rem 1.1rem; }
+#note.err { background:var(--red); }
 @media (max-width:1000px) { .inst { grid-template-columns:1fr 1fr; } .inst .acts { justify-content:flex-start; max-width:none; } }
-@media (max-width:620px) { .inst { grid-template-columns:1fr; } main, .nav { padding-left:1rem; padding-right:1rem; } }
+@media (max-width:620px) { .inst { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
 
-<div class="nav" id="nav" hidden>
-  <h1>SQL Instances</h1>
-  <div class="row">
+<header class="site-head">
+  <a href="/instances"><img src="/static/krea-logo.png" alt="Krea University" width="93" height="48"></a>
+  <nav class="site-nav" id="nav" aria-label="Main" hidden>
+    <a href="/" id="toDash">Sync dashboard</a>
+    <a href="/instances" aria-current="page">SQL instances</a>
     <span class="sub" id="who"></span>
-    <a class="btn" href="/" id="toDash">Sync dashboard</a>
     <button id="signOut">Sign out</button>
-  </div>
-</div>
+  </nav>
+</header>
 
-<main>
+<div class="hero"><div>
+  <h1>SQL instances</h1>
+  <p>Private copies of the ERP database, one port each. Changes made in a copy never reach the live system.</p>
+</div></div>
+
+<main class="page">
   <form class="panel login" id="login" hidden>
-    <h2>Sign in to SQL Instances</h2>
+    <h2>Sign in</h2>
     <div id="userLogin">
       <label>Username<input name="username" autocomplete="username"></label>
       <label>Password<input name="password" type="password" autocomplete="current-password"></label>
@@ -97,6 +86,12 @@ dialog p { margin-top:.7rem; }
     </section>
   </div>
 </main>
+
+<footer class="footer">
+  <p>For authorized users of the Krea System only. Unauthorized access is prohibited.</p>
+  <p>&copy; <span id="fyear"></span> <strong>Krea IT Team</strong></p>
+</footer>
+<script>document.getElementById('fyear').textContent = new Date().getFullYear();</script>
 
 <dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
 <div id="note" role="status" hidden></div>
@@ -201,7 +196,7 @@ function card(i) {
     <div><div class="mono">${x(location.hostname)}:${i.port}</div><div class="sub">MySQL user <span class="mono">${x(i.db_user)}</span></div></div>
     <div>${status(i)}<div class="sub">${x(sched(i.schedule))}</div></div>
     <div class="acts">
-      ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', 'go', b || (held ? 'disabled title="Disabled by an administrator"' : !i.ready && !i.disabled_by ? 'disabled title="Refresh it first"' : ''))}
+      ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', '', b || (held ? 'disabled title="Disabled by an administrator"' : !i.ready && !i.disabled_by ? 'disabled title="Refresh it first"' : ''))}
       ${busy(i) && i.job.can_cancel ? act('cancel', 'Cancel refresh') : act('refresh', 'Refresh', '', b || (i.disabled_by ? 'disabled title="Enable it first"' : ''))}
       ${act('schedule', 'Schedule')}
       ${act('password', 'Password', '', b || (i.state === 'running' ? '' : 'disabled title="Enable it first"'))}

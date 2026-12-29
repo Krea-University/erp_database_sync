@@ -1,0 +1,69 @@
+/* Krea University look, shared by every page. Colours and type follow krea.edu.in. */
+@font-face { font-family:'Manrope'; src:url(manrope.woff2) format('woff2'); font-weight:400 700; font-display:swap; }
+:root {
+  color-scheme: light;
+  --bg:#f4f6f8; --surface:#fff; --surface-2:#f4f6f8; --border:#d8dfe6; --border-dim:#e9edf1;
+  --text:#292c2f; --strong:#14212f; --text-muted:#5b6672; --text-dim:#6b7682; --muted:var(--text-muted);
+  --blue:#005da6;   --blue-bg:#e8f2fa;
+  --sky:#0d7daf;    --sky-bg:#e3f4fa;
+  --cyan:#81eef3;   --navy:#011530;
+  --green:#117d49;  --green-bg:#e6f4ec;
+  --red:#b3261e;    --red-bg:#fcebea;
+  --yellow:#855400; --yellow-bg:#fef3e0;
+  --r-sm:8px; --r:12px;
+  --mono:Consolas,'SFMono-Regular','Liberation Mono',monospace;
+}
+*, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+[hidden] { display:none !important; }
+body {
+  background:var(--bg); color:var(--text); font:15px/1.5 'Manrope','Segoe UI',Helvetica,Arial,sans-serif;
+  min-height:100vh; display:flex; flex-direction:column;
+}
+input, select, button { font-family:inherit; }
+:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+.mono { font-family:var(--mono); }
+
+/* Header */
+.site-head {
+  position:sticky; top:0; z-index:100; background:var(--surface); border-bottom:1px solid var(--border);
+  min-height:74px; padding:.7rem 2rem; display:flex; align-items:center; justify-content:space-between; gap:.7rem 1.5rem; flex-wrap:wrap;
+}
+.site-head img { display:block; height:48px; width:auto; }
+.site-nav { display:flex; align-items:center; gap:.7rem 1.4rem; flex-wrap:wrap; }
+.site-nav a:not(.btn) { color:var(--text); text-decoration:none; font-size:.9rem; font-weight:500; padding:.3rem 0; border-bottom:2px solid transparent; }
+.site-nav a:not(.btn):hover { color:var(--blue); }
+.site-nav a[aria-current] { color:var(--blue); font-weight:600; border-color:var(--blue); }
+
+/* Blue band; the first card of the page overlaps its lower edge */
+.hero { background:linear-gradient(180deg,#0a80bf,#005da6); color:#fff; padding:2.2rem 2rem 5.2rem; }
+.hero > div { max-width:1296px; margin:0 auto; }
+.hero h1 { font-size:clamp(1.7rem,4vw,2.5rem); font-weight:500; line-height:1.2; letter-spacing:-.01em; }
+.hero p { margin-top:.5rem; max-width:60ch; }
+.page { flex:1; width:100%; max-width:1360px; margin:-3.2rem auto 0; padding:0 2rem 2rem; }
+
+/* Buttons */
+button, .btn {
+  display:inline-flex; align-items:center; justify-content:center; gap:.4rem; padding:.65rem 1.15rem; border-radius:100px;
+  border:1px solid var(--border); background:var(--surface); color:var(--blue); cursor:pointer;
+  font-size:.82rem; font-weight:600; line-height:1; white-space:nowrap; text-decoration:none; transition:background .15s,border-color .15s;
+}
+button:hover:not(:disabled), .btn:hover:not(:disabled) { background:var(--blue-bg); border-color:var(--blue); }
+button:disabled { opacity:.45; cursor:not-allowed; }
+.pri, .btn-primary { background:var(--blue); border-color:var(--blue); color:#fff; text-transform:uppercase; }
+.pri:hover:not(:disabled), .btn-primary:hover:not(:disabled) { background:#123a59; border-color:#123a59; }
+.dan, .btn-danger { color:var(--red); }
+.dan:hover:not(:disabled), .btn-danger:hover:not(:disabled) { background:var(--red-bg); border-color:var(--red); }
+.btn-xs { padding:.42rem .8rem; font-size:.75rem; }
+
+/* Footer */
+.footer { background:var(--navy); color:#c5d2df; font-size:.8rem; padding:1.5rem 2rem; text-align:center; }
+.footer p + p { margin-top:.35rem; }
+.footer strong { color:#fff; font-weight:600; }
+
+@media (max-width:700px) {
+  .site-head { padding:.6rem 1rem; position:static; }
+  .site-head img { height:40px; }
+  .hero { padding:1.5rem 1rem 4.6rem; }
+  .page { padding:0 1rem 1.25rem; }
+}
+@media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }

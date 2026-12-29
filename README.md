@@ -120,6 +120,7 @@ erp_database_sync/
 ├── instances.py              ← extra SQL instances, one port each
 ├── instances_api.py          ← their API, logins and refresh schedule
 ├── web/instances.html        ← the Instances page
+├── web/static/               ← Krea theme shared by both pages (krea.css), logo, Manrope font
 ├── tests/                    ← python -m unittest discover -s tests
 ├── start_api.sh              ← install / manage the dashboard service
 ├── requirements.txt          ← Python deps (Flask, waitress) → .venv

@@ -23,7 +23,7 @@ from flask import Flask, jsonify, request, Response
 import instances
 import instances_api
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder="web/static")
 SCRIPT_DIR  = pathlib.Path(__file__).resolve().parent
 CRON_MARKER = "# erp_database_sync"
 STARTED_AT  = time.time()
@@ -612,66 +612,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ERP Sync Dashboard &mdash; Krea Onererp</title>
 <link rel="icon" type="image/x-icon" href="https://cdn.krea.edu.in/favicon.ico">
+<link rel="stylesheet" href="/static/krea.css">
 <style>
-:root {
-  --bg:         #0d1117;
-  --surface:    #161b22;
-  --surface-2:  #21262d;
-  --border:     #30363d;
-  --border-dim: #21262d;
-  --text:       #c9d1d9;
-  --text-muted: #8b949e;
-  --text-dim:   #6e7681;
-  --blue:       #58a6ff;
-  --blue-bg:    rgba(31,111,235,.13);
-  --green:      #3fb950;
-  --green-bg:   rgba(63,185,80,.13);
-  --red:        #f85149;
-  --red-bg:     rgba(248,81,73,.13);
-  --yellow:     #e3b341;
-  --yellow-bg:  rgba(227,179,65,.13);
-  --purple:     #d2a8ff;
-  --purple-bg:  rgba(210,168,255,.13);
-  --orange:     #ffa657;
-  --orange-bg:  rgba(255,166,87,.13);
-  --r-sm: 6px; --r: 10px; --r-lg: 14px;
-}
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-html { font-size: 16px; }
-body {
-  background: var(--bg); color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
-  min-height: 100vh; display: flex; flex-direction: column; line-height: 1.5;
-}
-::-webkit-scrollbar { width: 7px; height: 7px; }
-::-webkit-scrollbar-track { background: var(--bg); }
-::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
-.mono { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; }
 .num  { font-variant-numeric: tabular-nums; }
 
-/* ── Navbar ── */
-.navbar {
-  position: sticky; top: 0; z-index: 100;
-  background: rgba(13,17,23,.96); backdrop-filter: blur(14px);
-  border-bottom: 1px solid var(--border);
-  height: 62px; padding: 0 2rem;
-  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-}
-.brand { display: flex; align-items: center; gap: .75rem; flex-shrink: 0; }
-.brand-icon {
-  width: 38px; height: 38px; background: linear-gradient(135deg, #1f6feb 0%, #388bfd 100%);
-  border-radius: 10px; display: flex; align-items: center; justify-content: center;
-  font-size: 1.15rem; flex-shrink: 0;
-  box-shadow: 0 0 0 1px rgba(88,166,255,.2), 0 4px 12px rgba(31,111,235,.3);
-}
-.brand-name { font-size: .95rem; font-weight: 700; color: #e6edf3; line-height: 1.2; }
-.brand-sub  { font-size: .7rem;  color: var(--text-muted); line-height: 1.2; }
-.env-pill {
-  padding: .18rem .6rem; background: var(--green-bg); color: var(--green);
-  border: 1px solid rgba(63,185,80,.3); border-radius: 99px;
-  font-size: .62rem; font-weight: 800; letter-spacing: .1em;
-}
-.nav-right { display: flex; align-items: center; gap: 1rem; }
+/* ── Header ── */
 .conn-status { display: flex; align-items: center; gap: .4rem; font-size: .78rem; color: var(--text-muted); }
 .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); transition: background .3s; }
 .conn-dot.on  { background: var(--green); animation: blink 2.2s ease-in-out infinite; }
@@ -679,47 +624,25 @@ body {
 @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.45} }
 .token-row { display: flex; gap: .45rem; align-items: center; }
 .token-row input {
-  width: 185px; background: var(--surface-2); border: 1px solid var(--border);
-  border-radius: var(--r-sm); color: var(--text); padding: .42rem .8rem; font-size: .82rem; outline: none;
+  width: 170px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 100px; color: var(--text); padding: .5rem .95rem; font-size: .82rem; outline: none;
   transition: border-color .15s, box-shadow .15s;
 }
-.token-row input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(88,166,255,.15); }
+.token-row input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(0,93,166,.18); }
 .token-row input::placeholder { color: var(--text-dim); }
-
-/* ── Buttons ── */
-.btn {
-  display: inline-flex; align-items: center; gap: .4rem; padding: .5rem 1.05rem;
-  border-radius: var(--r-sm); border: 1px solid transparent; cursor: pointer;
-  font-size: .82rem; font-weight: 600; line-height: 1; white-space: nowrap; text-decoration: none;
-  transition: opacity .15s, transform .12s, box-shadow .15s;
-}
-.btn:hover:not(:disabled) { opacity: .85; transform: translateY(-1px); box-shadow: 0 4px 14px rgba(0,0,0,.3); }
-.btn:active:not(:disabled) { transform: translateY(0); box-shadow: none; }
-.btn:disabled { opacity: .35; cursor: not-allowed; }
-.btn-xs { padding: .28rem .6rem; font-size: .74rem; }
-.btn-sm { padding: .4rem .85rem; font-size: .8rem; }
-.btn-primary { background: #1a7f37; border-color: #238636; color: #fff; }
-.btn-danger  { background: var(--red-bg); border-color: rgba(248,81,73,.35); color: var(--red); }
-.btn-blue    { background: #1f6feb; border-color: #388bfd; color: #fff; }
-.btn-purple  { background: var(--purple-bg); border-color: rgba(210,168,255,.35); color: var(--purple); }
-.btn-outline { background: var(--surface-2); border-color: var(--border); color: var(--text); }
-
-/* ── Main ── */
-.main { flex: 1; padding: 1.75rem 2rem; max-width: 1360px; width: 100%; margin: 0 auto; }
 
 /* ── Running banner ── */
 .run-banner {
   display: none; margin-bottom: 1.25rem;
-  background: linear-gradient(90deg, rgba(31,111,235,.14), rgba(31,111,235,.04));
-  border: 1px solid rgba(88,166,255,.35); border-radius: var(--r); padding: 1rem 1.3rem;
+  background: var(--surface); border: 1px solid var(--blue); border-radius: var(--r); padding: 1rem 1.3rem;
 }
 .run-banner.show { display: block; }
 .run-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-.run-title { display: flex; align-items: center; gap: .6rem; font-weight: 700; color: #e6edf3; font-size: .92rem; }
+.run-title { display: flex; align-items: center; gap: .6rem; font-weight: 700; color: var(--strong); font-size: .92rem; }
 .run-meta { font-size: .76rem; color: var(--text-muted); display: flex; gap: 1.1rem; flex-wrap: wrap; margin-top: .55rem; }
 .run-meta b { color: var(--text); font-weight: 600; }
 .pbar { height: 8px; background: var(--surface-2); border-radius: 99px; overflow: hidden; margin-top: .75rem; }
-.pbar-fill { height: 100%; width: 0; background: linear-gradient(90deg, #1f6feb, #58a6ff); border-radius: 99px; transition: width .6s ease; }
+.pbar-fill { height: 100%; width: 0; background: var(--blue); border-radius: 99px; transition: width .6s ease; }
 .pbar-fill.indet { width: 30%; animation: indet 1.4s ease-in-out infinite; }
 @keyframes indet { 0%{margin-left:-30%} 100%{margin-left:100%} }
 
@@ -728,21 +651,10 @@ body {
 .metric-card {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--r);
   padding: 1.1rem 1.25rem; display: flex; flex-direction: column; gap: .6rem;
-  position: relative; overflow: hidden; transition: border-color .2s, transform .2s, box-shadow .2s;
 }
-.metric-card:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,.25); }
-.metric-card::after { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; }
-.c-blue::after   { background: var(--blue); }
-.c-green::after  { background: var(--green); }
-.c-purple::after { background: var(--purple); }
-.c-orange::after { background: var(--orange); }
-.c-yellow::after { background: var(--yellow); }
-.c-red::after    { background: var(--red); }
-.metric-top { display: flex; align-items: center; justify-content: space-between; }
-.metric-label { font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--text-muted); }
-.metric-icon  { font-size: 1.05rem; }
-.metric-value { font-size: 1.35rem; font-weight: 700; color: #e6edf3; min-height: 1.8rem; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
-.metric-value.sm { font-size: 1rem; }
+.metric-label { font-size: .82rem; font-weight: 600; color: var(--text-muted); }
+.metric-value { font-size: 1.6rem; font-weight: 500; line-height: 1.2; color: var(--blue); min-height: 1.8rem; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.metric-value.sm { font-size: 1.15rem; }
 .metric-detail { font-size: .72rem; color: var(--text-muted); }
 .locked { color: var(--text-dim); font-size: .8rem; font-weight: 500; }
 .mini-bar { height: 5px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
@@ -754,14 +666,14 @@ body {
   font-size: .72rem; font-weight: 700; letter-spacing: .03em; white-space: nowrap;
 }
 .sbadge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
-.sbadge-green  { background: var(--green-bg);  color: var(--green);  border: 1px solid rgba(63,185,80,.28); }
+.sbadge-green  { background: var(--green-bg);  color: var(--green);  border: 1px solid rgba(17,125,73,.28); }
 .sbadge-green .sbadge-dot { animation: pulseG 1.8s ease-in-out infinite; }
-@keyframes pulseG { 0%,100%{box-shadow:0 0 0 0 rgba(63,185,80,.5)} 60%{box-shadow:0 0 0 4px rgba(63,185,80,0)} }
-.sbadge-gray   { background: rgba(139,148,158,.1); color: var(--text-muted); border: 1px solid rgba(139,148,158,.2); }
-.sbadge-red    { background: var(--red-bg);    color: var(--red);    border: 1px solid rgba(248,81,73,.3); }
-.sbadge-yellow { background: var(--yellow-bg); color: var(--yellow); border: 1px solid rgba(227,179,65,.3); }
-.sbadge-blue   { background: var(--blue-bg);   color: var(--blue);   border: 1px solid rgba(88,166,255,.3); }
-.sbadge-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid rgba(210,168,255,.3); }
+@keyframes pulseG { 0%,100%{box-shadow:0 0 0 0 rgba(17,125,73,.5)} 60%{box-shadow:0 0 0 4px rgba(17,125,73,0)} }
+.sbadge-gray   { background: rgba(91,102,114,.1); color: var(--text-muted); border: 1px solid rgba(91,102,114,.2); }
+.sbadge-red    { background: var(--red-bg);    color: var(--red);    border: 1px solid rgba(179,38,30,.3); }
+.sbadge-yellow { background: var(--yellow-bg); color: var(--yellow); border: 1px solid rgba(133,84,0,.3); }
+.sbadge-blue   { background: var(--blue-bg);   color: var(--blue);   border: 1px solid rgba(0,93,166,.3); }
+.sbadge-purple { background: var(--sky-bg); color: var(--sky); border: 1px solid rgba(13,125,175,.3); }
 .tag { font-size: .66rem; padding: .1rem .45rem; border-radius: 4px; background: var(--surface-2); color: var(--text-muted); border: 1px solid var(--border); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
 
 /* ── Panels ── */
@@ -772,13 +684,13 @@ body {
 .panel { overflow: hidden; }
 .panel-head {
   display: flex; align-items: center; justify-content: space-between; gap: .75rem;
-  padding: .8rem 1.25rem; background: var(--surface-2); border-bottom: 1px solid var(--border);
+  padding: 1rem 1.25rem; border-bottom: 1px solid var(--border);
 }
-.panel-title { font-size: .88rem; font-weight: 700; color: #e6edf3; display: flex; align-items: center; gap: .5rem; }
+.panel-title { font-size: 1.05rem; font-weight: 600; color: var(--blue); display: flex; align-items: center; gap: .5rem; }
 .panel-sub   { font-size: .74rem; color: var(--text-muted); }
 .action-row  { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
 .countdown   { font-size: .73rem; color: var(--text-dim); padding-left: .25rem; }
-.two-col { display: grid; grid-template-columns: 3fr 2fr; gap: 1.25rem; }
+.two-col { display: grid; grid-template-columns: 2fr 1fr; gap: 1.25rem; }
 .two-col > .panel { margin-bottom: 1.25rem; min-width: 0; }
 .panel-empty { padding: 1.6rem 1rem; text-align: center; color: var(--text-dim); font-size: .8rem; }
 
@@ -788,17 +700,17 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 .tbl th {
   position: sticky; top: 0; background: var(--surface); z-index: 1;
   text-align: left; font-size: .67rem; text-transform: uppercase; letter-spacing: .06em;
-  color: var(--text-muted); font-weight: 700; padding: .55rem .8rem; border-bottom: 1px solid var(--border); white-space: nowrap;
+  color: var(--text-muted); font-weight: 700; padding: .55rem .6rem; border-bottom: 1px solid var(--border); white-space: nowrap;
 }
-.tbl td { padding: .5rem .8rem; border-bottom: 1px solid var(--border-dim); white-space: nowrap; vertical-align: middle; }
-.tbl tr:hover td { background: rgba(255,255,255,.02); }
+.tbl td { padding: .5rem .6rem; border-bottom: 1px solid var(--border-dim); white-space: nowrap; vertical-align: middle; }
+.tbl tr:hover td { background: var(--blue-bg); }
 .tbl .r { text-align: right; }
 .tbl .muted { color: var(--text-muted); }
 .tbl a { color: var(--blue); text-decoration: none; cursor: pointer; }
 .tbl a:hover { text-decoration: underline; }
 .dur { display: flex; align-items: center; gap: .5rem; }
 .dur-bar { height: 6px; border-radius: 99px; background: var(--blue); opacity: .7; min-width: 2px; }
-.dur-bar.full { background: var(--purple); }
+.dur-bar.full { background: var(--sky); }
 
 /* ── Key/value grid ── */
 .kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 0; }
@@ -817,67 +729,58 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 }
 .log-file-item:hover  { background: var(--surface-2); }
 .log-file-item.active { background: var(--blue-bg); border-left-color: var(--blue); }
-.log-file-name { font-family: 'SFMono-Regular', Consolas, monospace; font-size: .72rem; color: var(--blue); line-height: 1.4; margin-bottom: .18rem; word-break: break-all; }
+.log-file-name { font-family: var(--mono); font-size: .72rem; color: var(--blue); line-height: 1.4; margin-bottom: .18rem; word-break: break-all; }
 .log-file-meta { font-size: .67rem; color: var(--text-dim); }
 .log-content { flex: 1; overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
 .log-ph { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--text-dim); gap: .8rem; padding: 2rem; }
-.log-ph-icon { font-size: 2.8rem; opacity: .3; }
 .log-ph p    { font-size: .82rem; }
 .log-viewer  { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
 .log-toolbar {
   display: flex; align-items: center; justify-content: space-between; gap: .5rem;
   padding: .5rem 1rem; background: var(--surface-2); border-bottom: 1px solid var(--border);
-  font-size: .76rem; color: var(--text-muted); font-family: monospace;
+  font-size: .76rem; color: var(--text-muted); font-family: var(--mono);
 }
 .log-toolbar input {
   background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm);
   color: var(--text); padding: .25rem .55rem; font-size: .74rem; width: 150px; outline: none;
 }
 .log-body {
-  flex: 1; overflow-y: auto; background: #010409; max-height: 500px;
-  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; font-size: .74rem; line-height: 1.65;
+  /* Dark like the site's footer, with its own lighter text colours */
+  --text: #dbe5ee; --text-dim: #8fa1b3; --blue: #81eef3; --red: #ff9d94; --yellow: #f4c36b; --green: #7fdca9;
+  color-scheme: dark; flex: 1; overflow-y: auto; background: var(--navy); max-height: 500px;
+  font-family: var(--mono); font-size: .74rem; line-height: 1.65;
 }
 .log-line        { display: flex; min-height: 1.3em; padding: 0 .4rem; }
 .log-line:hover  { background: rgba(255,255,255,.025); }
-.ln { min-width: 3.4em; text-align: right; padding-right: .7rem; color: var(--text-dim); user-select: none; border-right: 1px solid #1c2128; margin-right: .7rem; flex-shrink: 0; padding-top: .06em; }
+.ln { min-width: 3.4em; text-align: right; padding-right: .7rem; color: var(--text-dim); user-select: none; border-right: 1px solid #1d3552; margin-right: .7rem; flex-shrink: 0; padding-top: .06em; }
 .lt { flex: 1; white-space: pre-wrap; word-break: break-all; color: var(--text); padding-top: .06em; }
 .ll-err  .lt { color: var(--red); }
 .ll-warn .lt { color: var(--yellow); }
 .ll-ok   .lt { color: var(--green); }
-.ll-head { background: rgba(31,111,235,.06); }
+.ll-head { background: rgba(129,238,243,.07); }
 .ll-head .lt { color: var(--blue); font-weight: 600; }
 .ll-dim  .lt { color: var(--text-dim); }
-
-/* ── Footer ── */
-.footer { border-top: 1px solid var(--border); background: var(--surface); font-size: .8rem; color: var(--text-muted); }
-.footer-top { background: rgba(248,81,73,.06); border-bottom: 1px solid rgba(248,81,73,.15); padding: .55rem 2rem; text-align: center; }
-.footer-notice { font-size: .72rem; color: rgba(248,81,73,.8); letter-spacing: .02em; }
-.footer-bottom { padding: .9rem 2rem; display: flex; align-items: center; justify-content: center; gap: 1.25rem; flex-wrap: wrap; }
-.footer .heart { color: var(--red); }
-.footer strong { color: var(--text); font-weight: 600; }
-.footer-sep { color: var(--text-dim); }
-.footer-version { color: var(--text-dim); font-size: .72rem; }
 
 /* ── Toast ── */
 .toast-container { position: fixed; bottom: 1.5rem; right: 1.5rem; display: flex; flex-direction: column; gap: .45rem; z-index: 9999; }
 .toast {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm);
   padding: .72rem 1.1rem; font-size: .82rem; max-width: 330px; display: flex; align-items: flex-start; gap: .5rem;
-  box-shadow: 0 8px 28px rgba(0,0,0,.45); animation: tin .22s ease;
+  box-shadow: 0 8px 28px rgba(1,21,48,.2); animation: tin .22s ease;
 }
-.toast.tg { border-color: rgba(63,185,80,.4); }
-.toast.tr { border-color: rgba(248,81,73,.4); }
-.toast.tb { border-color: rgba(88,166,255,.4); }
+.toast.tg { border-color: rgba(17,125,73,.4); }
+.toast.tr { border-color: rgba(179,38,30,.4); }
+.toast.tb { border-color: rgba(0,93,166,.4); }
 .t-ico { font-size: .88rem; flex-shrink: 0; margin-top: .05rem; }
 .t-msg { color: var(--text); line-height: 1.4; }
 @keyframes tin { from{transform:translateX(16px);opacity:0} to{transform:translateX(0);opacity:1} }
 
 /* ── Spinner ── */
 .spin {
-  display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.18); border-top-color: #fff;
+  display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(129,238,243,.25); border-top-color: var(--blue);
   border-radius: 50%; animation: rot .6s linear infinite; vertical-align: middle;
 }
-.spin.blue { border-color: rgba(88,166,255,.2); border-top-color: var(--blue); }
+.spin.blue { border-color: rgba(0,93,166,.2); border-top-color: var(--blue); }
 @keyframes rot { to{transform:rotate(360deg)} }
 
 /* ── Responsive ── */
@@ -885,9 +788,6 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 @media (max-width: 960px)  { .metrics-grid { grid-template-columns: repeat(2,1fr); } }
 @media (max-width: 520px)  { .metrics-grid { grid-template-columns: 1fr; } }
 @media (max-width: 700px) {
-  .navbar { padding: 0 1rem; }
-  .main   { padding: 1rem; }
-  .brand-sub, .env-pill { display: none; }
   .conn-status { display: none; }
   .token-row input { width: 130px; }
   .log-layout { flex-direction: column; }
@@ -897,37 +797,35 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 </head>
 <body>
 
-<!-- Navbar -->
-<nav class="navbar">
-  <div class="brand">
-    <div class="brand-icon">&#9881;</div>
-    <div>
-      <div class="brand-name">ERP Local DB Sync</div>
-      <div class="brand-sub">Krea Onererp &mdash; Database Replication</div>
-    </div>
-    <span class="env-pill">LIVE</span>
-  </div>
-  <div class="nav-right">
-    <a class="btn btn-outline btn-sm" href="/instances">Instances</a>
+<header class="site-head">
+  <a href="/"><img src="/static/krea-logo.png" alt="Krea University" width="93" height="48"></a>
+  <nav class="site-nav" aria-label="Main">
+    <a href="/" aria-current="page">Sync dashboard</a>
+    <a href="/instances">SQL instances</a>
     <div class="conn-status">
       <span class="conn-dot" id="connDot"></span>
       <span id="connLabel">Not connected</span>
     </div>
     <div class="token-row">
-      <input type="password" id="tokenInput" placeholder="API Token&hellip;" autocomplete="off">
-      <button class="btn btn-primary btn-sm" onclick="saveToken()">Connect</button>
+      <input type="password" id="tokenInput" placeholder="API token" aria-label="API token" autocomplete="off">
+      <button class="btn btn-primary" onclick="saveToken()">Connect</button>
     </div>
-  </div>
-</nav>
+  </nav>
+</header>
 
-<main class="main">
+<div class="hero"><div>
+  <h1>ERP database sync</h1>
+  <p>Keeps the local MySQL mirror up to date with the live Krea Onererp database.</p>
+</div></div>
+
+<main class="page">
 
   <!-- Running banner -->
   <div class="run-banner" id="runBanner">
     <div class="run-top">
       <div class="run-title"><span class="spin blue"></span><span id="runTitle">Sync running</span></div>
       <div class="action-row">
-        <button class="btn btn-xs btn-outline" id="btnRunLog">&#128196; Live log</button>
+        <button class="btn btn-xs" id="btnRunLog">Live log</button>
         <button class="btn btn-xs btn-danger" id="btnStop" onclick="stopSync()">&#9632; Stop</button>
       </div>
     </div>
@@ -937,48 +835,48 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 
   <!-- Metric Cards: row 1 (sync) -->
   <div class="metrics-grid">
-    <div class="metric-card c-blue">
-      <div class="metric-top"><span class="metric-label">Cron Job</span><span class="metric-icon">&#128260;</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Cron Job</span>
       <div class="metric-value" id="cronStatus">&mdash;</div>
       <div class="metric-detail mono" id="cronExpr">Schedule not loaded</div>
     </div>
-    <div class="metric-card c-purple">
-      <div class="metric-top"><span class="metric-label">Last Sync</span><span class="metric-icon">&#9200;</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Last Sync</span>
       <div class="metric-value sm" id="lastSync">&mdash;</div>
       <div class="metric-detail" id="lastSyncDetail">Timezone &mdash; IST &bull; UTC+5:30</div>
     </div>
-    <div class="metric-card c-yellow">
-      <div class="metric-top"><span class="metric-label">Next Run</span><span class="metric-icon">&#9203;</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Next Run</span>
       <div class="metric-value sm" id="nextRun">&mdash;</div>
       <div class="metric-detail" id="nextRunDetail">&mdash;</div>
     </div>
-    <div class="metric-card c-orange">
-      <div class="metric-top"><span class="metric-label">Avg Duration</span><span class="metric-icon">&#9889;</span></div>
-      <div class="metric-value" id="avgDur"><span class="locked">&#128274; Connect</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Avg Duration</span>
+      <div class="metric-value" id="avgDur"><span class="locked">Connect to view</span></div>
       <div class="metric-detail" id="avgDurDetail">Incremental &bull; last 10 runs</div>
     </div>
   </div>
 
   <!-- Metric Cards: row 2 (infrastructure) -->
   <div class="metrics-grid">
-    <div class="metric-card c-green">
-      <div class="metric-top"><span class="metric-label">Local MySQL</span><span class="metric-icon">&#128024;</span></div>
-      <div class="metric-value" id="mysqlStatus"><span class="locked">&#128274; Connect</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Local MySQL</span>
+      <div class="metric-value" id="mysqlStatus"><span class="locked">Connect to view</span></div>
       <div class="metric-detail" id="mysqlDetail">&mdash;</div>
     </div>
-    <div class="metric-card c-blue">
-      <div class="metric-top"><span class="metric-label">Mirror Size</span><span class="metric-icon">&#128451;</span></div>
-      <div class="metric-value" id="mirrorSize"><span class="locked">&#128274; Connect</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Mirror Size</span>
+      <div class="metric-value" id="mirrorSize"><span class="locked">Connect to view</span></div>
       <div class="metric-detail" id="mirrorDetail">&mdash;</div>
     </div>
-    <div class="metric-card c-purple">
-      <div class="metric-top"><span class="metric-label">Disk</span><span class="metric-icon">&#128190;</span></div>
-      <div class="metric-value" id="diskFree"><span class="locked">&#128274; Connect</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Disk</span>
+      <div class="metric-value" id="diskFree"><span class="locked">Connect to view</span></div>
       <div class="mini-bar"><span id="diskBar" style="width:0"></span></div>
       <div class="metric-detail" id="diskDetail">&mdash;</div>
     </div>
-    <div class="metric-card c-orange">
-      <div class="metric-top"><span class="metric-label">Backups &amp; Logs</span><span class="metric-icon">&#128203;</span></div>
+    <div class="metric-card">
+      <span class="metric-label">Backups &amp; Logs</span>
       <div class="metric-value" id="backupCount">&mdash;</div>
       <div class="metric-detail" id="backupSize">&mdash;</div>
     </div>
@@ -986,13 +884,13 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 
   <!-- Controls -->
   <div class="control-panel">
-    <span class="panel-title">&#9881; Quick Actions</span>
+    <span class="panel-title">Quick Actions</span>
     <div class="action-row">
-      <button class="btn btn-primary" id="btnEnable"  onclick="cronAction('enable')" disabled>&#10003; Enable Cron</button>
-      <button class="btn btn-danger"  id="btnDisable" onclick="cronAction('disable')" disabled>&#10007; Disable Cron</button>
-      <button class="btn btn-blue"    id="btnRunInc"  onclick="runJob('incremental')" disabled title="Copy only tables that changed">&#9654; Incremental Sync</button>
-      <button class="btn btn-purple"  id="btnRunFull" onclick="runJob('full')" disabled title="Re-copy every table">&#10227; Full Sync</button>
-      <button class="btn btn-outline" onclick="refresh()">&#8635; Refresh</button>
+      <button class="btn" id="btnEnable"  onclick="cronAction('enable')" disabled>Enable cron</button>
+      <button class="btn btn-danger"  id="btnDisable" onclick="cronAction('disable')" disabled>Disable cron</button>
+      <button class="btn btn-primary" id="btnRunInc"  onclick="runJob('incremental')" disabled title="Copy only tables that changed">Incremental sync</button>
+      <button class="btn" id="btnRunFull" onclick="runJob('full')" disabled title="Re-copy every table">Full sync</button>
+      <button class="btn" onclick="refresh()">Refresh</button>
       <span class="countdown" id="countdown"></span>
     </div>
   </div>
@@ -1001,14 +899,14 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
   <div class="two-col">
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title">&#128202; Sync History</span>
+        <span class="panel-title">Sync History</span>
         <span class="panel-sub" id="histMeta"></span>
       </div>
       <div class="tbl-wrap" id="histWrap"><div class="panel-empty">Connect with your API token to view history</div></div>
     </div>
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title">&#128450; Databases</span>
+        <span class="panel-title">Databases</span>
         <span class="panel-sub" id="dbMeta"></span>
       </div>
       <div class="tbl-wrap" id="dbWrap"><div class="panel-empty">Connect with your API token to view databases</div></div>
@@ -1019,13 +917,13 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
   <div class="two-col">
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title">&#128034; Slowest Tables &mdash; Last Run</span>
+        <span class="panel-title">Slowest Tables &mdash; Last Run</span>
         <span class="panel-sub" id="slowMeta"></span>
       </div>
       <div class="tbl-wrap" id="slowWrap"><div class="panel-empty">No data yet</div></div>
     </div>
     <div class="panel">
-      <div class="panel-head"><span class="panel-title">&#128421; System &amp; Configuration</span></div>
+      <div class="panel-head"><span class="panel-title">System &amp; Configuration</span></div>
       <div id="sysWrap"><div class="panel-empty">Connect with your API token to view system info</div></div>
     </div>
   </div>
@@ -1033,7 +931,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
   <!-- Log Reports -->
   <div class="panel">
     <div class="panel-head">
-      <span class="panel-title">&#128203; Log Reports</span>
+      <span class="panel-title">Log Reports</span>
       <span class="panel-sub" id="logMeta"></span>
     </div>
     <div class="log-layout">
@@ -1042,7 +940,6 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
       </div>
       <div class="log-content">
         <div class="log-ph" id="logPh">
-          <div class="log-ph-icon">&#128196;</div>
           <p>Select a log file from the left panel</p>
         </div>
         <div class="log-viewer" id="logViewer" style="display:none">
@@ -1051,7 +948,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
             <div class="action-row">
               <input id="logFilter" placeholder="Filter lines&hellip;" oninput="renderLog()">
               <label style="font-size:.72rem;display:flex;align-items:center;gap:.3rem"><input type="checkbox" id="logFollow" checked style="width:auto"> Follow</label>
-              <button class="btn btn-xs btn-outline" onclick="scrollBottom()">&#8595; Bottom</button>
+              <button class="btn btn-xs" onclick="scrollBottom()">&#8595; Bottom</button>
             </div>
           </div>
           <div class="log-body" id="logBody"><div id="logLines"></div></div>
@@ -1064,16 +961,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: .78rem; }
 
 <!-- Footer -->
 <footer class="footer">
-  <div class="footer-top">
-    <span class="footer-notice">&#128274; Authorized Access Only &mdash; This system is restricted to authorized users of the Krea System. Unauthorized access is prohibited.</span>
-  </div>
-  <div class="footer-bottom">
-    <span>Made with <span class="heart">&#10084;&#65039;</span> by <strong>Krea IT Team</strong></span>
-    <span class="footer-sep">&bull;</span>
-    <span class="footer-version">ERP Local DB Sync &mdash; Krea Onererp</span>
-    <span class="footer-sep">&bull;</span>
-    <span class="footer-version">&copy; <span id="fyear"></span> Krea IT. All rights reserved.</span>
-  </div>
+  <p>For authorized users of the Krea System only. Unauthorized access is prohibited.</p>
+  <p>&copy; <span id="fyear"></span> <strong>Krea IT Team</strong></p>
 </footer>
 <script>document.getElementById('fyear').textContent = new Date().getFullYear();</script>
 
@@ -1164,7 +1053,7 @@ function renderRunning(r) {
     r.eta_s != null ? `ETA <b class="num">~${dur(r.eta_s)}</b>` : '',
     `Started <b>${x(r.started)}</b>`,
     `Trigger <b>${x(r.trigger)}</b>`,
-  ].filter(Boolean).join('');
+  ].filter(Boolean).map(t => `<span>${t}</span>`).join('');
   $('btnRunLog').onclick = () => openLog(r.log);
 }
 
@@ -1209,7 +1098,7 @@ function renderHistory(hist) {
       <td class="num">${x(h.started)}<div class="muted" style="font-size:.68rem">${x(h.trigger || '')}</div></td>
       <td><span class="tag">${x(h.mode)}</span></td>
       <td>${statusBadge(h.status)}</td>
-      <td><div class="dur"><span class="num" style="min-width:58px">${dur(h.duration_s)}</span><span class="dur-bar ${h.mode==='full'?'full':''}" style="width:${Math.round(70 * h.duration_s / max)}px"></span></div></td>
+      <td><div class="dur"><span class="num" style="min-width:58px">${dur(h.duration_s)}</span><span class="dur-bar ${h.mode==='full'?'full':''}" style="width:${Math.round(45 * h.duration_s / max)}px"></span></div></td>
       <td class="r num">${n(h.tables_synced)}</td>
       <td class="r num muted">${n(h.tables_skipped)}</td>
       <td class="r num" style="${h.tables_failed ? 'color:var(--red);font-weight:700' : ''}">${n(h.tables_failed)}</td>
