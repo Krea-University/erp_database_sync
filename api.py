@@ -36,6 +36,7 @@ ENV_KEYS = {
     "LOG_DIR", "BACKUP_DIR", "STATE_DIR", "API_TOKEN", "API_PORT", "LOG_KEEP_COUNT",
     "BACKUP_KEEP_COUNT", "BACKUP_KEEP_DAYS", "SYNC_MODE", "SYNC_PARALLEL",
     "SYNC_CHANGE_DETECT", "FULL_SYNC_HOUR", "SYNC_EXCLUDE_DBS", "SYNC_EXCLUDE_TABLES",
+    "SYNC_SCHEMA_ONLY_TABLES",
     "MYSQL_LOCAL_PORT", "MYSQL_BUFFER_POOL",
 }
 
@@ -449,7 +450,8 @@ def api_overview():
         "system":     _sysinfo(),
         "config":     {k: os.environ.get(k, "") for k in (
             "SYNC_MODE", "SYNC_PARALLEL", "SYNC_CHANGE_DETECT", "FULL_SYNC_HOUR",
-            "SYNC_EXCLUDE_DBS", "SYNC_EXCLUDE_TABLES", "BACKUP_KEEP_COUNT", "BACKUP_KEEP_DAYS",
+            "SYNC_EXCLUDE_DBS", "SYNC_EXCLUDE_TABLES", "SYNC_SCHEMA_ONLY_TABLES",
+            "BACKUP_KEEP_COUNT", "BACKUP_KEEP_DAYS",
             "LOG_KEEP_COUNT", "MYSQL_LOCAL_PORT",
             "MYSQL_BUFFER_POOL")},
     })
@@ -1259,6 +1261,7 @@ function renderSystem(d) {
     ['Parallel workers', c.SYNC_PARALLEL || '4'],
     ['Daily full sync', c.FULL_SYNC_HOUR !== '' && c.FULL_SYNC_HOUR != null ? `first run after ${c.FULL_SYNC_HOUR}:00` : 'off'],
     ['Excluded', [c.SYNC_EXCLUDE_DBS, c.SYNC_EXCLUDE_TABLES].filter(Boolean).join(' · ') || 'none'],
+    ['Schema only', c.SYNC_SCHEMA_ONLY_TABLES || 'none'],
     ['Retention', `${c.BACKUP_KEEP_COUNT || 3} runs / ${c.BACKUP_KEEP_DAYS || 1}d · ${c.LOG_KEEP_COUNT || 14} logs`],
     ['Buffer pool', c.MYSQL_BUFFER_POOL || '1G'],
     ['Backup disk', b.backups ? `${bytes(b.backups.free)} free (${b.backups.pct}% used)` : '—'],

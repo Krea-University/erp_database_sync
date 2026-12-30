@@ -117,21 +117,24 @@ local_load() {    # reads SQL from stdin
 }
 
 # ── Worker: copy one table (run in parallel via xargs) ────────────────────────
-# $1 = "db<TAB>table<TAB>fingerprint<TAB>size"
+# $1 = "db<TAB>table<TAB>fingerprint<TAB>size<TAB>schema-only"
 sync_table() {
-  local db tbl fp size
-  IFS=$'\t' read -r db tbl fp size <<< "$1"
+  local db tbl fp size schema_only
+  IFS=$'\t' read -r db tbl fp size schema_only <<< "$1"
   local dir="${RUN_DIR}/${db}"
   local file="${dir}/${tbl//\//_}.sql.gz"
   local errf; errf="$(mktemp)"
   local t0=$SECONDS status="OK"
   mkdir -p "$dir"
 
-  if ! remote_dump "$db" "$tbl" 2>"$errf" | $GZIP_CMD > "$file"; then
-    status="FAIL_DUMP"
-  elif ! $GZIP_CMD -dc "$file" | local_load "$db" 2>>"$errf"; then
-    status="FAIL_RESTORE"
+  if [[ "$schema_only" == "1" ]]; then
+    remote_dump --no-data "$db" "$tbl" 2>"$errf" | $GZIP_CMD > "$file" || status="FAIL_DUMP"
   else
+    remote_dump "$db" "$tbl" 2>"$errf" | $GZIP_CMD > "$file" || status="FAIL_DUMP"
+  fi
+  if [[ "$status" == "OK" ]] && ! $GZIP_CMD -dc "$file" | local_load "$db" 2>>"$errf"; then
+    status="FAIL_RESTORE"
+  elif [[ "$status" == "OK" ]]; then
     # Fresh statistics → good query plans on the mirror + accurate sizes
     local_query -e "ANALYZE TABLE \`${db//\`/\`\`}\`.\`${tbl//\`/\`\`}\`;" >/dev/null 2>&1 || true
   fi
@@ -139,7 +142,7 @@ sync_table() {
   local bytes secs=$((SECONDS - t0))
   bytes=$(stat -c %s "$file" 2>/dev/null || echo 0)
   if [[ "$status" == "OK" ]]; then
-    log "  ✓ ${db}.${tbl}  ($(human "$bytes"), ${secs}s)"
+    log "  ✓ ${db}.${tbl}$( [[ "$schema_only" == "1" ]] && echo ' (schema only)' )  ($(human "$bytes"), ${secs}s)"
   else
     log "[ERROR] ${db}.${tbl}: ${status} — $(grep -v '^mysqldump: \[Warning\]' "$errf" | head -c 600 | tr '\n' ' ')"
   fi
@@ -433,6 +436,7 @@ fi
 
 # Exclusion filters (regex, read via ENVIRON so backslashes survive)
 export SYNC_EXCLUDE_DBS="${SYNC_EXCLUDE_DBS:-}" SYNC_EXCLUDE_TABLES="${SYNC_EXCLUDE_TABLES:-}"
+export SYNC_SCHEMA_ONLY_TABLES="${SYNC_SCHEMA_ONLY_TABLES:-}"
 EXCLUDE_AWK='
   ENVIRON["SYNC_EXCLUDE_DBS"]    != "" && $1 ~ ("^(" ENVIRON["SYNC_EXCLUDE_DBS"] ")$")             { next }
   ENVIRON["SYNC_EXCLUDE_TABLES"] != "" && NF > 3 && ($1 "." $2) ~ ("^(" ENVIRON["SYNC_EXCLUDE_TABLES"] ")$") { next }
@@ -449,7 +453,11 @@ if [[ "${SYNC_CHANGE_DETECT:-stats}" == "checksum" ]]; then
   log "Computing CHECKSUM TABLE on remote (SYNC_CHANGE_DETECT=checksum) …"
   : > "${WORK}/checksums.tsv"
   for db in "${DBS[@]}"; do
-    tbl_list=$(awk -F'\t' -v OFS='' -v d="$db" '$1==d && $3=="BASE TABLE" {gsub(/`/,"``",$2); printf "%s`%s`.`%s`", (n++ ? "," : ""), d, $2}' "${WORK}/remote_tables.tsv")
+    tbl_list=$(awk -F'\t' -v OFS='' -v d="$db" '
+      $1==d && $3=="BASE TABLE" &&
+      !(ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] != "" && ($1 "." $2) ~ ("^(" ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] ")$")) {
+        gsub(/`/,"``",$2); printf "%s`%s`.`%s`", (n++ ? "," : ""), d, $2
+      }' "${WORK}/remote_tables.tsv")
     [[ -z "$tbl_list" ]] && continue
     remote_sql -e "CHECKSUM TABLE ${tbl_list};" 2>>"$LOG_FILE" \
       | awk -F'\t' -v OFS='\t' -v d="$db" '{ t = substr($1, length(d) + 2); print d, t, $2 }' \
@@ -459,6 +467,29 @@ if [[ "${SYNC_CHANGE_DETECT:-stats}" == "checksum" ]]; then
     FILENAME == ARGV[1] { ck[$1 FS $2] = $3; next }
     $3 == "BASE TABLE" { split($5, p, "|"); $5 = p[1] "|ck:" ck[$1 FS $2] }
     { print }' "${WORK}/checksums.tsv" "${WORK}/remote_tables.tsv" > "${WORK}/remote_tables.tmp"
+  mv -f "${WORK}/remote_tables.tmp" "${WORK}/remote_tables.tsv"
+fi
+
+# Schema-only tables use a schema fingerprint, not a data fingerprint, so
+# changes to their rows never cause repeated table rebuilds or data transfers.
+: > "${WORK}/schema_fingerprints.tsv"
+while IFS=$'\t' read -r db tbl type _; do
+  [[ "$type" == "BASE TABLE" && "${db}.${tbl}" =~ ^(${SYNC_SCHEMA_ONLY_TABLES})$ ]] || continue
+  db_quoted="${db//\`/\`\`}"
+  tbl_quoted="${tbl//\`/\`\`}"
+  schema_fp=$(remote_sql -e "SHOW CREATE TABLE \`${db_quoted}\`.\`${tbl_quoted}\`;" 2>>"$LOG_FILE" \
+    | sed -E 's/AUTO_INCREMENT=[0-9]+/AUTO_INCREMENT=/' | sha256sum | cut -d' ' -f1)
+  if [[ -z "$schema_fp" ]]; then
+    log "[ERROR] Could not fingerprint schema for ${db}.${tbl}"
+    exit 1
+  fi
+  printf '%s\t%s\tschema:%s\n' "$db" "$tbl" "$schema_fp" >> "${WORK}/schema_fingerprints.tsv"
+done < "${WORK}/remote_tables.tsv"
+if [[ -s "${WORK}/schema_fingerprints.tsv" ]]; then
+  awk -F'\t' -v OFS='\t' '
+    FILENAME == ARGV[1] { schema[$1 FS $2] = $3; next }
+    (($1 FS $2) in schema) { $5 = schema[$1 FS $2] }
+    { print }' "${WORK}/schema_fingerprints.tsv" "${WORK}/remote_tables.tsv" > "${WORK}/remote_tables.tmp"
   mv -f "${WORK}/remote_tables.tmp" "${WORK}/remote_tables.tsv"
 fi
 
@@ -494,7 +525,9 @@ awk -F'\t' -v OFS='\t' -v full="$FULL_FLAG" -v jobs="${WORK}/jobs.tsv" -v skip="
   FILENAME == ARGV[2] { if ($3 == "BASE TABLE") have[$1 FS $2] = 1; next }
   $3 == "BASE TABLE" {
     k = $1 FS $2
-    if (full || !(k in have) || !(k in old) || old[k] != $5) print $1, $2, $5, $4 > jobs
+    schema_only = ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] != "" &&
+                  ($1 "." $2) ~ ("^(" ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] ")$")
+    if (full || !(k in have) || !(k in old) || old[k] != $5) print $1, $2, $5, $4, (schema_only ? 1 : 0) > jobs
     else                                                       print $1, $2, $5     > skip
   }' "$FP_FILE" "${WORK}/local_tables.tsv" "${WORK}/remote_tables.tsv"
 touch "${WORK}/jobs.tsv" "${WORK}/skipped.tsv"

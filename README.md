@@ -50,12 +50,19 @@ Every run also:
 - runs `ANALYZE TABLE` on every restored table (accurate stats → good query plans)
 - retries any table that failed in the previous run
 
+Set `SYNC_SCHEMA_ONLY_TABLES` to a regular expression matching `db.table` names to
+create or refresh those tables' schemas locally without copying their rows. This is
+useful for large tables such as photos or access logs. For example,
+`SYNC_SCHEMA_ONLY_TABLES='erp\.photo|erp\.access_log'`. Matching tables are empty
+after a schema refresh; use `SYNC_EXCLUDE_TABLES` instead if the tables should not
+exist in the local mirror at all.
+
 **Change detection** (`SYNC_CHANGE_DETECT`):
 
 | Value | How | Cost on production |
 |---|---|---|
 | `stats` (default) | `CREATE_TIME`, `UPDATE_TIME`, row estimate, data length, `AUTO_INCREMENT` from `information_schema` | Instant |
-| `checksum` | `CHECKSUM TABLE` — exact | Reads every row of every table |
+| `checksum` | `CHECKSUM TABLE` — exact | Reads every row of each non-schema-only table |
 
 > `stats` can, rarely, miss an UPDATE-only change on a table MySQL evicted from its cache
 > (e.g. after a production restart) — the daily full sync catches that. With `checksum`
@@ -228,6 +235,7 @@ by IP — Cloud SQL's server certificate is issued to `project:instance`, not th
 | `FULL_SYNC_HOUR` | `2` | First run at/after this hour each day is full. Empty = never automatic |
 | `SYNC_EXCLUDE_DBS` | — | Regex of databases to skip, e.g. `'test_.*\|old_erp'` |
 | `SYNC_EXCLUDE_TABLES` | — | Regex of `db.table` to skip, e.g. `'erp\.audit_log\|.*\.tmp_.*'` |
+| `SYNC_SCHEMA_ONLY_TABLES` | — | Regex of `db.table` to copy only the schema, e.g. `'erp\.photo\|erp\.access_log'` |
 | `SYNC_DROP_MISSING` | `1` | Drop local tables deleted on production |
 | `SYNC_DROP_MAX` | `100` | Safety cap — skip drops if more than N would be dropped |
 | `FAST_RESTORE_DISABLE_REDO` | `0` | `1` = disable InnoDB redo log while loading > 50 tables (2–3× faster; a power cut mid-load means re-creating the volume + full sync) |
