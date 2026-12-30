@@ -123,7 +123,7 @@ sync_table() {
   IFS=$'\t' read -r db tbl fp size schema_only <<< "$1"
   local dir="${RUN_DIR}/${db}"
   local file="${dir}/${tbl//\//_}.sql.gz"
-  local errf; errf="$(mktemp)"
+  local errf restore_err; errf="$(mktemp)"; restore_err="$(mktemp)"
   local t0=$SECONDS status="OK"
   mkdir -p "$dir"
 
@@ -132,11 +132,34 @@ sync_table() {
   else
     remote_dump "$db" "$tbl" 2>"$errf" | $GZIP_CMD > "$file" || status="FAIL_DUMP"
   fi
-  if [[ "$status" == "OK" ]] && ! $GZIP_CMD -dc "$file" | local_load "$db" 2>>"$errf"; then
-    status="FAIL_RESTORE"
-  elif [[ "$status" == "OK" ]]; then
-    # Fresh statistics → good query plans on the mirror + accurate sizes
-    local_query -e "ANALYZE TABLE \`${db//\`/\`\`}\`.\`${tbl//\`/\`\`}\`;" >/dev/null 2>&1 || true
+  if [[ "$status" == "OK" ]]; then
+    local attempt=1 relaxed=0
+    local -a load_opts=()
+    while :; do
+      : > "$restore_err"
+      if $GZIP_CMD -dc "$file" | local_load "${load_opts[@]}" "$db" 2>"$restore_err"; then
+        cat "$restore_err" >> "$errf"
+        break
+      fi
+      cat "$restore_err" >> "$errf"
+      if grep -q '^ERROR 1118 ' "$restore_err" && [[ "$relaxed" == "0" ]]; then
+        relaxed=1
+        load_opts=(--init-command="SET SESSION innodb_strict_mode=OFF")
+        log "[WARN] ${db}.${tbl}: row-size check failed; retrying with InnoDB strict mode disabled for this restore session."
+      elif grep -q '^ERROR 1213 ' "$restore_err" && [[ "$attempt" -lt 3 ]]; then
+        log "[WARN] ${db}.${tbl}: restore deadlock; retrying (${attempt}/2)."
+        sleep "$attempt"
+      else
+        status="FAIL_RESTORE"
+        break
+      fi
+      attempt=$((attempt + 1))
+    done
+    if [[ "$status" == "OK" ]]; then
+      [[ "$relaxed" == "0" ]] || log "[WARN] ${db}.${tbl}: restored with relaxed InnoDB row-size checks; future larger rows may still fail."
+      # Fresh statistics → good query plans on the mirror + accurate sizes
+      local_query -e "ANALYZE TABLE \`${db//\`/\`\`}\`.\`${tbl//\`/\`\`}\`;" >/dev/null 2>&1 || true
+    fi
   fi
 
   local bytes secs=$((SECONDS - t0))
@@ -144,12 +167,19 @@ sync_table() {
   if [[ "$status" == "OK" ]]; then
     log "  ✓ ${db}.${tbl}$( [[ "$schema_only" == "1" ]] && echo ' (schema only)' )  ($(human "$bytes"), ${secs}s)"
   else
-    log "[ERROR] ${db}.${tbl}: ${status} — $(grep -v '^mysqldump: \[Warning\]' "$errf" | head -c 600 | tr '\n' ' ')"
+    local detail_file="$errf"
+    [[ "$status" == "FAIL_RESTORE" ]] && detail_file="$restore_err"
+    log "[ERROR] ${db}.${tbl}: ${status} — $(grep -v '^mysqldump: \[Warning\]' "$detail_file" | head -c 600 | tr '\n' ' ')"
+    if [[ "$status" == "FAIL_DUMP" ]] && grep -q 'Error 3024:' "$errf"; then
+      log "[ERROR] ${db}.${tbl}: production interrupted the dump; review its max_execution_time or configure this table as schema-only."
+    elif [[ "$status" == "FAIL_RESTORE" ]] && grep -q '^ERROR 1054 ' "$restore_err"; then
+      log "[ERROR] ${db}.${tbl}: inspect the dump at the reported line for the invalid column or trigger (requires BACKUP_KEEP_COUNT > 0)."
+    fi
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$status" "$db" "$tbl" "$fp" "$bytes" "$secs" >> "$RESULTS_FILE"
 
   [[ "${BACKUP_KEEP_COUNT:-3}" == "0" ]] && rm -f "$file"
-  rm -f "$errf"
+  rm -f "$errf" "$restore_err"
 }
 
 # ── Cron registration (used by setup.sh and the dashboard's Enable Cron) ──────

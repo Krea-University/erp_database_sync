@@ -499,6 +499,10 @@ gunzip < /var/erp_sync/backups/run_20261009_100000_full/erp_main/orders.sql.gz \
 | Symptom | Fix |
 |---|---|
 | `mysqldump: Access denied` | Check `PROD_DB_USER` / `PROD_DB_PASS` in `.env` |
+| `FAIL_DUMP` with error 3024 | The production server interrupted the dump. Ask its administrator to review `max_execution_time` and any other enforced timeout; changing a global timeout can affect other clients. If rows are not needed locally, use `SYNC_SCHEMA_ONLY_TABLES`, e.g. `'logs\.transaction_log'`. |
+| `FAIL_RESTORE` with error 1118 | The worker retries with `innodb_strict_mode=OFF` for that restore session only. If it still fails, inspect the table definition and local MySQL compatibility; some rows may not fit even with relaxed checks. |
+| `FAIL_RESTORE` with error 1213 | Deadlocked restores are retried twice. If they still fail, retry later or reduce `SYNC_PARALLEL`. |
+| `FAIL_RESTORE` with error 1054 | Inspect the reported line in the retained table dump (`BACKUP_KEEP_COUNT` must be greater than zero); correct the incompatible column reference or trigger at its source. Triggers are not silently omitted. |
 | `Can't connect to MySQL server` | `telnet $PROD_DB_HOST $PROD_DB_PORT` — verify firewall |
 | `mysql_local not running` | `docker compose up -d` |
 | `MySQL did not become ready` | `docker compose logs mysql_local` — check root password |
