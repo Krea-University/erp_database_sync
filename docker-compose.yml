@@ -16,7 +16,7 @@ services:
     # Set MYSQL_BUFFER_POOL in .env to ~50–70% of server RAM (e.g. 4G, 8G)
     command: --innodb-buffer-pool-size=${MYSQL_BUFFER_POOL:-1G}
     ports:
-      - "0.0.0.0:${MYSQL_LOCAL_PORT:-3306}:3306"
+      - "${MYSQL_BIND_ADDRESS:-0.0.0.0}:${MYSQL_LOCAL_PORT:-3306}:3306"
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       TZ: Asia/Kolkata

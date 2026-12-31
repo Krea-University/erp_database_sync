@@ -42,16 +42,12 @@ RUN_GROUP="$(id -gn "$RUN_USER")"
 
 # ── Load vars from .env ───────────────────────────────────────────────────────
 load_env() {
-  API_PORT=8080
-  LOG_DIR="${SCRIPT_DIR}/logs"
-  if [[ -f "${SCRIPT_DIR}/.env" ]]; then
-    while IFS= read -r line; do
-      if   [[ "$line" =~ ^[[:space:]]*# ]];      then continue
-      elif [[ "$line" =~ ^API_PORT=([0-9]+) ]];  then API_PORT="${BASH_REMATCH[1]}"
-      elif [[ "$line" =~ ^LOG_DIR=(.+)$ ]];      then LOG_DIR="${BASH_REMATCH[1]//[\'\"]/}"
-      fi
-    done < "${SCRIPT_DIR}/.env"
-  fi
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/env_loader.sh"
+  API_PORT=""; LOG_DIR=""
+  load_env_file "${SCRIPT_DIR}/.env" || true
+  API_PORT="${API_PORT:-8080}"
+  LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
   API_LOG="${LOG_DIR}/api.log"
 }
 

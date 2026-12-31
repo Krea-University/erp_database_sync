@@ -6,7 +6,9 @@ Usage:
   python3 api.py          # foreground (debugging)
 """
 import os
+import re
 import glob
+import hmac
 import json
 import time
 import shutil
@@ -22,6 +24,7 @@ from flask import Flask, jsonify, request, Response
 
 import instances
 import instances_api
+import masters
 
 app = Flask(__name__)
 SCRIPT_DIR  = pathlib.Path(__file__).resolve().parent
@@ -33,7 +36,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # ── Load simple vars from .env ────────────────────────────────────────────────
 ENV_KEYS = {
-    "LOG_DIR", "BACKUP_DIR", "STATE_DIR", "API_TOKEN", "API_PORT", "LOG_KEEP_COUNT",
+    "LOG_DIR", "BACKUP_DIR", "STATE_DIR", "API_PORT", "LOG_KEEP_COUNT",
     "BACKUP_KEEP_COUNT", "BACKUP_KEEP_DAYS", "SYNC_MODE", "SYNC_PARALLEL",
     "SYNC_CHANGE_DETECT", "FULL_SYNC_HOUR", "SYNC_EXCLUDE_DBS", "SYNC_EXCLUDE_TABLES",
     "SYNC_SCHEMA_ONLY_TABLES",
@@ -41,33 +44,16 @@ ENV_KEYS = {
 }
 
 
-def _unquote(val):
-    val = val.strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
-        quote, val = val[0], val[1:-1]
-        if quote == '"':
-            for esc in ('\\$', '\\"', '\\`', '\\\\'):
-                val = val.replace(esc, esc[1])
-    return val
-
-
 def _load_env():
-    env_path = SCRIPT_DIR / ".env"
-    if not env_path.exists():
-        return
-    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if key in ENV_KEYS:
-            os.environ.setdefault(key, _unquote(val))
+    # One parser for .env, so the dashboard and the instances never read a value differently
+    for key in ENV_KEYS:
+        val = instances.env_value(key, None)
+        if val is not None:
+            os.environ.setdefault(key, val)
 
 
 _load_env()
 
-API_TOKEN  = os.environ.get("API_TOKEN", "")
 BACKUP_DIR = os.environ.get("BACKUP_DIR") or str(SCRIPT_DIR / "backups")
 LOG_DIR    = os.environ.get("LOG_DIR")    or str(SCRIPT_DIR / "logs")
 STATE_DIR  = os.environ.get("STATE_DIR")  or str(SCRIPT_DIR / "state")
@@ -79,10 +65,11 @@ app.register_blueprint(instances_api.bp)
 def require_token(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
-        if not API_TOKEN:
-            return jsonify({"error": "API_TOKEN not set in .env"}), 500
+        problem = instances.token_problem()
+        if problem:
+            return jsonify({"error": problem}), 503
         t = request.headers.get("X-API-Token", "") or request.args.get("token", "")
-        if t != API_TOKEN:
+        if not hmac.compare_digest(t.encode(), instances.env_value("API_TOKEN").encode()):
             return jsonify({"error": "Unauthorized"}), 401
         return f(*args, **kwargs)
     return wrapper
@@ -135,16 +122,6 @@ def _read_json(path):
             return json.load(f)
     except (OSError, ValueError):
         return None
-
-
-def _pid_alive(pid):
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
 
 
 def _tail_lines(path, n):
@@ -216,6 +193,15 @@ def _write_crontab(content):
     subprocess.run(["crontab", "-"], input=content, text=True, check=True, timeout=10)
 
 
+_OWN_SCRIPT = re.compile(r"(?<![^\s\"'])" + re.escape(SYNC_SH) + r"(?![^\s\"'])")
+
+
+def _is_sync_line(lines, i):
+    """Whether crontab line i is ours, and not somebody's rsync.sh or db_sync.sh."""
+    return "sync.sh" in lines[i] and ((i > 0 and CRON_MARKER in lines[i - 1])
+                                      or bool(_OWN_SCRIPT.search(lines[i])))
+
+
 def _cron_info():
     if not _crontab_available():
         return False, None
@@ -285,24 +271,7 @@ def _next_cron_run(expr):
 
 # ── Sync state (written by sync.sh into STATE_DIR) ────────────────────────────
 def _current_run():
-    cur = _read_json(os.path.join(STATE_DIR, "current.json"))
-    if not cur or not _pid_alive(cur.get("pid")):
-        return None
-    ok = failed = 0
-    try:
-        with open(os.path.join(STATE_DIR, "current_results.tsv"), encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if line.startswith("OK"):
-                    ok += 1
-                elif line.startswith("FAIL"):
-                    failed += 1
-    except OSError:
-        pass
-    elapsed = int(time.time() - cur.get("started_epoch", time.time()))
-    done, total = ok + failed, cur.get("total", 0)
-    eta = int(elapsed / done * (total - done)) if cur.get("phase") == "copying" and done else None
-    cur.update({"done": done, "ok": ok, "failed": failed, "elapsed_s": elapsed, "eta_s": eta})
-    return cur
+    return instances.current_run(STATE_DIR)
 
 
 def _history(limit=30):
@@ -343,13 +312,14 @@ def _log_files():
 
 def _system_log_files():
     return [p for p in (f"{LOG_DIR}/api.log", f"{LOG_DIR}/launcher.log", f"{LOG_DIR}/cron.log",
-                        *sorted(glob.glob(f"{LOG_DIR}/instance_*.log")))
+                        *sorted(glob.glob(f"{LOG_DIR}/instance_*.log")),
+                        *sorted(glob.glob(f"{LOG_DIR}/master_*.log")))
             if os.path.isfile(p)]
 
 
 @cached(60)
 def _backup_stats():
-    runs = glob.glob(f"{BACKUP_DIR}/run_*")
+    runs = glob.glob(f"{BACKUP_DIR}/run_*") + glob.glob(f"{BACKUP_DIR}/master_*/run_*")
     legacy = glob.glob(f"{BACKUP_DIR}/dump_all_*.sql.gz")
     size = sum(_dir_size(r) for r in runs) + sum(os.path.getsize(f) for f in legacy if os.path.exists(f))
     return {"count": len(runs) + len(legacy), "bytes": size}
@@ -411,7 +381,8 @@ def api_status():
     nxt = _next_cron_run(expr) if enabled else None
     return jsonify({
         "cron_enabled":    enabled,
-        "cron_expr":       expr,
+        # Public endpoint: the schedule only, not the command with its paths
+        "cron_expr":       " ".join(expr.split()[:5]) if expr else None,
         "next_run":        nxt.strftime("%Y-%m-%d %H:%M:%S") if nxt else None,
         "last_sync":       last["finished"] if last else _fmt_ts(_mtime(logs[0]) if logs else 0),
         "last_status":     last["status"] if last else None,
@@ -448,7 +419,8 @@ def api_overview():
         "backups":    _backup_stats(),
         "disk":       {"backups": _disk(BACKUP_DIR), "docker": _disk("/var/lib/docker"), "logs": _disk(LOG_DIR)},
         "system":     _sysinfo(),
-        "config":     {k: os.environ.get(k, "") for k in (
+        # Settings saved in the UI win over .env, as in sync.sh
+        "config":     {k: masters.default_overrides().get(k, os.environ.get(k, "")) for k in (
             "SYNC_MODE", "SYNC_PARALLEL", "SYNC_CHANGE_DETECT", "FULL_SYNC_HOUR",
             "SYNC_EXCLUDE_DBS", "SYNC_EXCLUDE_TABLES", "SYNC_SCHEMA_ONLY_TABLES",
             "BACKUP_KEEP_COUNT", "BACKUP_KEEP_DAYS",
@@ -474,15 +446,15 @@ def _read_text(path):
 def api_cron_enable():
     lines = _read_crontab().splitlines()
     new, changed = [], False
-    for line in lines:
-        if line.strip().startswith("# DISABLED:") and "sync.sh" in line:
+    for i, line in enumerate(lines):
+        if line.strip().startswith("# DISABLED:") and _is_sync_line(lines, i):
             new.append(line.replace("# DISABLED: ", "", 1))
             changed = True
         else:
             new.append(line)
     if changed:
         _write_crontab("\n".join(new) + "\n")
-    elif not any("sync.sh" in l for l in lines):
+    elif not any(_is_sync_line(lines, i) for i in range(len(lines))):
         # No cron entry at all yet — register one from the schedule in .env
         r = subprocess.run(["bash", SYNC_SH, "--install-cron"], capture_output=True, text=True,
                            timeout=30, cwd=str(SCRIPT_DIR))
@@ -497,8 +469,8 @@ def api_cron_enable():
 def api_cron_disable():
     lines = _read_crontab().splitlines()
     new, changed = [], False
-    for line in lines:
-        if "sync.sh" in line and not line.strip().startswith("#"):
+    for i, line in enumerate(lines):
+        if not line.strip().startswith("#") and _is_sync_line(lines, i):
             new.append(f"# DISABLED: {line}")
             changed = True
         else:
@@ -1139,6 +1111,7 @@ async function loadOverview() {
   let r;
   try { r = await fetch('/api/overview', { headers: hdrs() }); } catch(e) { return; }
   if (r.status === 401) { authed = false; setConn('bad'); return; }
+  if (r.status === 503) { authed = false; setConn(false); toast((await r.json()).error, 'r'); return; }
   if (!r.ok) return;
   authed = true; setConn(true);
   const d = await r.json();
@@ -1435,7 +1408,7 @@ if __name__ == "__main__":
     print(f"  Backup dir : {BACKUP_DIR}")
     print(f"  Log dir    : {LOG_DIR}")
     print(f"  State dir  : {STATE_DIR}")
-    print(f"  Auth token : {'SET' if API_TOKEN else 'NOT SET - add API_TOKEN to .env'}\n", flush=True)
+    print(f"  Auth token : {instances.token_problem() or 'SET'}\n", flush=True)
     instances_api.start_scheduler()
     try:
         from waitress import serve

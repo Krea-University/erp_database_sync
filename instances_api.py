@@ -17,6 +17,7 @@ from flask import Blueprint, g, jsonify, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import instances as core
+import masters
 from instances import InstanceError
 
 bp  = Blueprint("instances", __name__)
@@ -39,6 +40,8 @@ def _instance_error(e):
 # ── Login ─────────────────────────────────────────────────────────────────────
 def _identify():
     token, expected = request.headers.get("X-API-Token", ""), core.env_value("API_TOKEN")
+    if token and core.token_problem():
+        raise InstanceError(core.token_problem(), 503)
     if token and expected and hmac.compare_digest(token.encode(), expected.encode()):
         return {"name": "admin", "admin": True}
     with _auth_lock:
@@ -138,14 +141,19 @@ def list_instances():
     except InstanceError as e:
         states, docker_error = {}, str(e)
     out = []
+    engines = {n: m["engine"] for n, m in masters.load().items()}
     for name, i in sorted(core.load().items(), key=lambda kv: kv[1]["port"]):
         if who["admin"] or name in who["instances"]:
             out.append({"name": name, "label": i["label"], "port": i["port"], "db_user": i["db_user"],
+                        "master": core.master_of(i), "engine": engines.get(core.master_of(i), "mysql"),
                         "memory": i["memory"], "schedule": i["schedule"], "disabled_by": i["disabled_by"],
                         "last_refresh": i["last_refresh"], "ready": core.ready(i), "job": core.job(name),
                         "state": "unknown" if docker_error else states.get(name, "missing")})
     res = {"user": who["name"], "admin": who["admin"], "instances": out, "docker_error": docker_error}
     if who["admin"]:
+        res["masters"] = masters.overview()
+        res["master_options"] = {"images": masters.IMAGES, "ssl_modes": masters.SSL_MODES,
+                                 "schedules": masters.SCHEDULES}
         res["users"] = [{"name": n, "instances": u["instances"]}
                         for n, u in sorted(core.read_json(USERS, {}).items())]
     return jsonify(res)
@@ -162,7 +170,8 @@ def suggest_port():
 def create_instance():
     d = body()
     password = core.create(d.get("name"), d.get("port"), d.get("label") or "", d.get("db_user") or "",
-                           d.get("db_password") or "", d.get("memory") or "512M", d.get("schedule"))
+                           d.get("db_password") or "", d.get("memory") or "512M", d.get("schedule"),
+                           d.get("master") or core.DEFAULT)
     log.info("instance %s created", d["name"])
     return jsonify({"status": "creating", "db_password": password,
                     "db_user": core.get(d["name"])["db_user"]}), 201
@@ -211,6 +220,45 @@ def instance_action(name, action):
     return jsonify({"status": action + "d"})
 
 
+# ── Masters (admin) ───────────────────────────────────────────────────────────
+@bp.post("/api/masters")
+@admin_only
+def create_master():
+    d = body()
+    missing = masters.create(d.get("name"), d)
+    log.info("master %s created", d["name"])
+    return jsonify({"status": "created", "problem": missing}), 201
+
+
+@bp.patch("/api/masters/<master>")
+@admin_only
+def edit_master(master):
+    return jsonify({"status": "saved", "problem": masters.edit(master, body())})
+
+
+@bp.delete("/api/masters/<master>")
+@admin_only
+def delete_master(master):
+    if body().get("confirm") != master:
+        raise InstanceError("Type the master's name to confirm")
+    masters.delete(master)
+    log.info("master %s deleted", master)
+    return jsonify({"status": "deleted"})
+
+
+@bp.post("/api/masters/<master>/<any(sync, stop, test):action>")
+@admin_only
+def master_action(master, action):
+    log.info("master %s: %s", master, action)
+    if action == "test":
+        return jsonify(masters.test(master))
+    if action == "stop":
+        masters.stop_sync(master)
+        return jsonify({"status": "stopping"})
+    masters.start_sync(master, body().get("mode") or "")
+    return jsonify({"status": "running"}), 202
+
+
 # ── Users (admin) ─────────────────────────────────────────────────────────────
 @bp.put("/api/users/<username>")
 @admin_only
@@ -249,13 +297,14 @@ def delete_user(username):
     return jsonify({"status": "deleted"})
 
 
-# ── Scheduled refreshes ───────────────────────────────────────────────────────
+# ── Scheduled syncs and refreshes ───────────────────────────────────────────────────────
 def start_scheduler():
     def loop():
         while True:
-            try:
-                core.run_due()
-            except Exception:
-                log.exception("Scheduled refresh check failed")
+            for check in (masters.run_due, core.run_due):
+                try:
+                    check()
+                except Exception:
+                    log.exception("Schedule check failed")
             time.sleep(30)
     threading.Thread(target=loop, daemon=True, name="instance-scheduler").start()

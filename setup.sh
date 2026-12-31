@@ -10,10 +10,9 @@
 #   5. Configure MySQL        (native_password + users)
 #   6. Register cron job      (duplicate-safe)
 #   7. Enable MySQL auto-start (systemd)
-#   8. Start MariaDB          (port 3307)
-#   9. Run first sync
-#  10. Start web dashboard    (Docker container)
-#  11. Summary
+#   8. Run first sync
+#   9. Start web dashboard    (systemd service)
+#  10. Summary
 # =============================================================================
 set -euo pipefail
 
@@ -31,7 +30,7 @@ err()  { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
 step() { echo -e "\n${BOLD}━━  $*  ━━${RESET}"; }
 
 # ── 1. Validate .env ──────────────────────────────────────────────────────────
-step "1 / 11  Validating .env"
+step "1 / 10  Validating .env"
 
 if [[ ! -f "$ENV_FILE" ]]; then
   err ".env not found. Copy .env.example → .env and fill it in."
@@ -48,10 +47,23 @@ for var in PROD_DB_HOST PROD_DB_USER PROD_DB_PASS MYSQL_ROOT_PASSWORD; do
     exit 1
   fi
 done
+
+# The values in .env.example are public, and MySQL + the dashboard are on the network
+EXAMPLES=()
+[[ "$PROD_DB_PASS" == "your_production_password" ]] && EXAMPLES+=("PROD_DB_PASS")
+[[ "$MYSQL_ROOT_PASSWORD" == "local_root_password" ]] && EXAMPLES+=("MYSQL_ROOT_PASSWORD")
+case "${API_TOKEN:-}" in ""|change_me_strong_token|'ERP@Sync#2026!') EXAMPLES+=("API_TOKEN") ;; esac
+case "${MYSQL_USERS_JSON:-}" in *'AppP@ssw0rd!'*|*'R3adOnly#2024'*) EXAMPLES+=("MYSQL_USERS_JSON") ;; esac
+if [[ "${#EXAMPLES[@]}" -gt 0 ]]; then
+  err "Still empty or an example value in .env: ${EXAMPLES[*]}"
+  err "Set your own values. If MySQL is already set up, change its root password there first,"
+  err "then in .env — the container ignores a new MYSQL_ROOT_PASSWORD once it has data."
+  exit 1
+fi
 ok ".env is valid."
 
 # ── 2. Install prerequisites ──────────────────────────────────────────────────
-step "2 / 11  Installing prerequisites"
+step "2 / 10  Installing prerequisites"
 
 PREREQ="${SCRIPT_DIR}/install_prerequisites.sh"
 if [[ -f "$PREREQ" ]]; then
@@ -67,9 +79,9 @@ else
 fi
 
 # ── 3. Make all scripts executable ───────────────────────────────────────────
-step "3 / 11  Setting script permissions"
+step "3 / 10  Setting script permissions"
 
-for f in setup.sh sync.sh start_api.sh start_mariadb.sh \
+for f in setup.sh sync.sh start_api.sh \
           install_prerequisites.sh deploy_ubuntu.sh; do
   [[ -f "${SCRIPT_DIR}/${f}" ]] && chmod +x "${SCRIPT_DIR}/${f}" && ok "chmod +x ${f}"
 done
@@ -93,7 +105,7 @@ else
 fi
 
 # ── 4. Start MySQL ────────────────────────────────────────────────────────────
-step "4 / 11  Starting MySQL (port ${MYSQL_LOCAL_PORT:-3306})"
+step "4 / 10  Starting MySQL (port ${MYSQL_LOCAL_PORT:-3306})"
 
 ${COMPOSE} -f "${SCRIPT_DIR}/docker-compose.yml" up -d mysql_local
 log "Waiting for MySQL to be ready …"
@@ -107,7 +119,7 @@ done
 ok "MySQL is ready."
 
 # ── 5. Configure MySQL ────────────────────────────────────────────────────────
-step "5 / 11  Configuring MySQL users"
+step "5 / 10  Configuring MySQL users"
 
 log "Setting root to mysql_native_password …"
 docker exec mysql_local mysql \
@@ -136,14 +148,16 @@ for i in $(seq 0 $((USER_COUNT - 1))); do
     -e "
       CREATE USER IF NOT EXISTS '${DB_USER}'@'${DB_HOST}'
         IDENTIFIED WITH mysql_native_password BY '${DB_PASS}';
+      ALTER USER '${DB_USER}'@'${DB_HOST}'
+        IDENTIFIED WITH mysql_native_password BY '${DB_PASS}';
       GRANT ${DB_PRIVS} ON *.* TO '${DB_USER}'@'${DB_HOST}';
       FLUSH PRIVILEGES;
-    " 2>/dev/null
+    " || { err "Could not create MySQL user '${DB_USER}' (see the message above)."; exit 1; }
   ok "  User '${DB_USER}'@'${DB_HOST}'  [${DB_PRIVS}]"
 done
 
 # ── 6. Register cron job ──────────────────────────────────────────────────────
-step "6 / 11  Registering sync cron job"
+step "6 / 10  Registering sync cron job"
 
 SYNC_SCRIPT="${SCRIPT_DIR}/sync.sh"
 if [[ -n "${SYNC_CRON_OVERRIDE:-}" ]]; then
@@ -160,7 +174,7 @@ else
 fi
 
 # ── 7. MySQL auto-start on boot ───────────────────────────────────────────────
-step "7 / 11  Enabling MySQL auto-start on boot"
+step "7 / 10  Enabling MySQL auto-start on boot"
 
 if command -v systemctl &>/dev/null; then
   SUDO_CMD=""; [[ "$EUID" -ne 0 ]] && SUDO_CMD="sudo"
@@ -193,23 +207,13 @@ else
   warn "systemd not found — skipping MySQL auto-start."
 fi
 
-# ── 8. Start MariaDB ──────────────────────────────────────────────────────────
-step "8 / 11  Starting MariaDB (port 3307)"
-
-MARIADB_SCRIPT="${SCRIPT_DIR}/start_mariadb.sh"
-if [[ -f "$MARIADB_SCRIPT" ]]; then
-  bash "$MARIADB_SCRIPT" start
-else
-  warn "start_mariadb.sh not found — skipping MariaDB."
-fi
-
-# ── 9. First sync ─────────────────────────────────────────────────────────────
-step "9 / 11  Running initial database sync"
+# ── 8. First sync ─────────────────────────────────────────────────────────────
+step "8 / 10  Running initial database sync"
 
 bash "$SYNC_SCRIPT"
 
-# ── 10. Start web dashboard ───────────────────────────────────────────────────
-step "10 / 11  Starting web dashboard"
+# ── 9. Start web dashboard ───────────────────────────────────────────────────
+step "9 / 10  Starting web dashboard"
 
 START_API="${SCRIPT_DIR}/start_api.sh"
 if [[ -f "$START_API" ]]; then
@@ -218,8 +222,8 @@ else
   warn "start_api.sh not found — skipping dashboard."
 fi
 
-# ── 11. Summary ───────────────────────────────────────────────────────────────
-step "11 / 11  Done"
+# ── 10. Summary ───────────────────────────────────────────────────────────────
+step "10 / 10  Done"
 
 SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
 
@@ -229,7 +233,6 @@ echo    "╔══════════════════════�
 echo    "║          Krea Onererp — Setup Complete                   ║"
 echo    "╠══════════════════════════════════════════════════════════╣"
 echo -e "║  MySQL        : ${CYAN}${SERVER_IP}:${MYSQL_LOCAL_PORT:-3306}${RESET}"
-echo -e "║  MariaDB      : ${CYAN}${SERVER_IP}:3307${RESET}"
 echo -e "║  Sync cron    : ${CRON_EXPR}"
 echo -e "║  Logs         : ${LOG_DIR:-/var/erp_sync/logs}"
 echo -e "║  Dashboard    : ${CYAN}http://${SERVER_IP}:${API_PORT:-8080}${RESET}"

@@ -74,13 +74,15 @@ dialog p { margin-top:.7rem; }
     <div id="userLogin">
       <label>Username<input name="username" autocomplete="username"></label>
       <label>Password<input name="password" type="password" autocomplete="current-password"></label>
+      <p class="hint">Your administrator creates this login for you. It is not your database user.</p>
     </div>
     <div id="adminLogin" hidden>
       <label>Admin API token<input name="token" type="password" autocomplete="off"></label>
+      <p class="hint">The value of API_TOKEN in the .env file on the server.</p>
     </div>
     <p class="err" id="loginErr" role="alert" style="margin-top:.8rem"></p>
     <div class="foot" style="justify-content:space-between">
-      <button type="button" id="swapLogin">Use admin token</button>
+      <button type="button" id="swapLogin">I am the administrator</button>
       <button class="pri">Sign in</button>
     </div>
   </form>
@@ -90,6 +92,10 @@ dialog p { margin-top:.7rem; }
     <section class="panel">
       <header><h2>Instances</h2><button class="pri" data-act="new" id="btnNew">New instance</button></header>
       <div id="list"></div>
+    </section>
+    <section class="panel" id="mastersPanel">
+      <header><h2>Masters</h2><button data-act="master-new">New master</button></header>
+      <div id="masters"></div>
     </section>
     <section class="panel" id="usersPanel">
       <header><h2>Users</h2><button data-act="user-new">New user</button></header>
@@ -134,7 +140,7 @@ function showLogin(msg) {
 $('swapLogin').onclick = () => {
   const admin = $('adminLogin').hidden;
   $('adminLogin').hidden = !admin; $('userLogin').hidden = admin;
-  $('swapLogin').textContent = admin ? 'Use username' : 'Use admin token';
+  $('swapLogin').textContent = admin ? 'Use username' : 'I am the administrator';
 };
 $('login').onsubmit = async e => {
   e.preventDefault();
@@ -168,14 +174,17 @@ async function load() {
   }
   $('login').hidden = true; $('nav').hidden = $('app').hidden = false;
   $('who').textContent = 'Signed in as ' + data.user;
-  $('btnNew').hidden = $('usersPanel').hidden = $('toDash').hidden = !data.admin;
+  $('btnNew').hidden = $('usersPanel').hidden = $('mastersPanel').hidden = $('toDash').hidden = !data.admin;
   $('dockerErr').textContent = data.docker_error || '';
   const html = data.instances.map(card).join('') || `<div class="empty">${data.admin
     ? 'No instances yet. Create one for each team or person who needs a private copy.' : 'No instance is assigned to you. Ask your administrator.'}</div>`;
   // Redraw only on change, so keyboard focus survives the polling
   const users = data.admin ? data.users.map(userRow).join('') || '<div class="empty">No users yet. Users can manage only the instances you assign to them.</div>' : '';
-  if (html + users !== drawn) { $('list').innerHTML = html; $('users').innerHTML = users; drawn = html + users; }
-  timer = setTimeout(load, data.instances.some(busy) ? 3000 : 15000);
+  const masters = data.admin ? data.masters.map(masterRow).join('') : '';
+  if (html + masters + users !== drawn) {
+    $('list').innerHTML = html; $('masters').innerHTML = masters; $('users').innerHTML = users; drawn = html + masters + users;
+  }
+  timer = setTimeout(load, data.instances.some(busy) || (data.masters || []).some(syncing) ? 3000 : 15000);
 }
 const busy = i => !!i.job && i.job.status === 'running';
 const when = t => t ? new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'never';
@@ -197,8 +206,9 @@ function card(i) {
   const held = i.disabled_by === 'admin' && !data.admin;
   const act = (a, t, c = '', dis = '') => `<button data-act="${a}" data-name="${x(i.name)}" class="${c}" ${dis}>${t}</button>`;
   return `<article class="inst">
-    <div><h3>${x(i.label || i.name)}</h3><div class="sub">${i.label ? x(i.name) + ', ' : ''}${x(i.memory)} memory</div></div>
-    <div><div class="mono">${x(location.hostname)}:${i.port}</div><div class="sub">MySQL user <span class="mono">${x(i.db_user)}</span></div></div>
+    <div><h3>${x(i.label || i.name)}</h3><div class="sub">${i.label ? x(i.name) + ', ' : ''}${x(i.memory)} memory</div>
+      <div class="sub">${ENGINE[i.engine]} copy of ${x(i.master)}</div></div>
+    <div><div class="mono">${x(location.hostname)}:${i.port}</div><div class="sub">Database user <span class="mono">${x(i.db_user)}</span></div></div>
     <div>${status(i)}<div class="sub">${x(sched(i.schedule))}</div></div>
     <div class="acts">
       ${on ? act('disable', 'Disable', 'dan', b) : act('enable', 'Enable', 'go', b || (held ? 'disabled title="Disabled by an administrator"' : !i.ready && !i.disabled_by ? 'disabled title="Refresh it first"' : ''))}
@@ -206,6 +216,39 @@ function card(i) {
       ${act('schedule', 'Schedule')}
       ${act('password', 'Password', '', b || (i.state === 'running' ? '' : 'disabled title="Enable it first"'))}
       ${data.admin ? act('edit', 'Edit', '', b) + act('delete', 'Delete', 'dan', b) : ''}
+    </div></article>`;
+}
+const ENGINE = { mysql: 'MySQL', mariadb: 'MariaDB' };
+const syncing = m => !!m.running || !!m.job && m.job.status === 'running';
+const every = n => !n ? 'Only when someone clicks Sync' : n < 60 ? `Every ${n} minutes` : n === 60 ? 'Every hour' : n === 1440 ? 'Every day' : `Every ${n / 60} hours`;
+const RUN = { success: ['on', 'Synced'], partial: ['bad', 'Synced with errors'], failed: ['bad', 'Last sync failed'], cancelled: ['off', 'Last sync was stopped'] };
+function masterStatus(m) {
+  if (syncing(m)) {
+    const r = m.running, pct = r && r.phase === 'copying' && r.total ? Math.floor(r.done * 100 / r.total) : null;
+    return `<div class="st busy">Syncing</div><div class="sub">${r ? x(r.phase) + (pct != null ? `, ${r.done} of ${r.total} tables` : '') : x(m.job.phase)}</div>
+      <progress max="100" aria-label="Sync progress" ${pct != null ? `value="${pct}"` : ''}></progress>`;
+  }
+  if (m.problem) return `<div class="st bad">Not ready</div><div class="err">${x(m.problem)}</div>`;
+  const l = m.last_run, failed = m.job && m.job.status === 'failed';
+  const s = failed ? RUN.failed : l ? RUN[l.status] || ['off', l.status] : ['off', 'Never synced'];
+  return `<div class="st ${s[0]}">${x(s[1])}</div>${l ? `<div class="sub">${x(l.finished)}: ${l.tables_synced} copied, ${l.tables_failed} failed</div>` : ''}
+    ${failed ? `<div class="err">${x(m.job.error)}</div>` : ''}`;
+}
+function masterRow(m) {
+  const env = m.name === 'default', b = syncing(m) ? 'disabled' : '';
+  const act = (a, t, c = '', dis = '') => `<button data-act="master-${a}" data-name="${x(m.name)}" class="${c}" ${dis}>${t}</button>`;
+  return `<article class="inst">
+    <div><h3>${x(m.label || m.name)}</h3><div class="sub">${m.label ? x(m.name) + ', ' : ''}${ENGINE[m.engine]} ${x(m.version)}</div>
+      <div class="sub">${m.instances.length ? 'Used by ' + x(m.instances.join(', ')) : 'No instances'}</div></div>
+    <div><div class="mono">${m.host ? `${x(m.host)}:${m.port}` : 'No host'}</div><div class="sub">User <span class="mono">${x(m.user)}</span></div>
+      <div class="sub">Password from <span class="mono">${x(m.password_var)}</span> in .env</div></div>
+    <div>${masterStatus(m)}<div class="sub">${env ? 'Scheduled on the sync dashboard' : every(m.schedule)}</div></div>
+    <div class="acts">
+      ${m.running ? act('stop', 'Stop', 'dan') : act('sync', 'Sync', 'go', b || (m.problem ? 'disabled' : ''))}
+      ${act('test', 'Test', '', m.host ? '' : 'disabled')}
+      ${m.log ? act('log', 'Log') : ''}
+      ${act('edit', 'Edit', '', b)}
+      ${env ? (m.from_env ? '' : act('reset', 'Use .env', '', b)) : act('delete', 'Delete', 'dan', b)}
     </div></article>`;
 }
 function userRow(u) {
@@ -233,7 +276,7 @@ function showSecret(port, user, pw) {
     <div class="secret mono">Host: ${x(location.hostname)}\nPort: ${port}\nUser: ${x(user)}\nPassword: ${x(pw)}</div>`, 'I saved it');
 }
 function schedFields(s) {
-  return `<label>Refresh from the mirror<select name="stype">
+  return `<label>Refresh from the master's mirror<select name="stype">
       <option value="manual">Only when someone clicks Refresh</option><option value="daily">Every day</option><option value="weekly">Every week</option></select></label>
     <div data-if="weekly"><label>Day<select name="sday">${DAYS.map((d, n) => `<option value="${n}">${d}</option>`).join('')}</select></label></div>
     <div data-if="daily weekly"><label>Time (server time)<input type="time" name="stime" value="${x(s.time || '03:00')}"></label>
@@ -252,12 +295,14 @@ const acts = {
     dialog('New instance', `
       <label>Name <span class="hint">lowercase letters, digits, dashes; cannot be changed later</span><input name="iname" required pattern="[a-z0-9][a-z0-9\\-]{0,30}"></label>
       <label>Label <span class="hint">optional, for example the team</span><input name="label" maxlength="80"></label>
+      <label>Master <span class="hint">the server to copy; cannot be changed later</span><select name="master">${data.masters.map(m =>
+        `<option value="${x(m.name)}">${x(m.label || m.name)} (${ENGINE[m.engine]})</option>`).join('')}</select></label>
       <label>Port<input name="port" type="number" min="1024" max="65535" required value="${port ?? ''}"></label>
       <label>Memory <span class="hint">for example 512M or 2G</span><input name="memory" required value="512M" pattern="[1-9][0-9]*[MG]"></label>
-      <label>MySQL user <span class="hint">empty = same as the name</span><input name="dbuser" pattern="[A-Za-z0-9_]{1,32}" autocomplete="off"></label>
-      <label>MySQL password <span class="hint">empty = generate one</span><input name="dbpass" type="password" minlength="8" autocomplete="new-password"></label>
+      <label>Database user <span class="hint">empty = same as the name</span><input name="dbuser" pattern="[A-Za-z0-9_]{1,32}" autocomplete="off"></label>
+      <label>Database password <span class="hint">empty = generate one</span><input name="dbpass" type="password" minlength="8" autocomplete="new-password"></label>
       ${schedFields({})}`, 'Create', async f => {
-      const r = await api('POST', '/api/instances', { name: f.iname.value, label: f.label.value, port: +f.port.value,
+      const r = await api('POST', '/api/instances', { name: f.iname.value, master: f.master.value, label: f.label.value, port: +f.port.value,
         memory: f.memory.value, db_user: f.dbuser.value, db_password: f.dbpass.value, schedule: readSched(f) });
       const p = f.port.value;
       return () => showSecret(p, r.db_user, r.db_password);
@@ -279,7 +324,7 @@ const acts = {
     wireSched(i.schedule);
   },
   password(i) {
-    dialog(`New MySQL password for ${i.db_user}`, `<p>The current password stops working for new connections.</p>
+    dialog(`New database password for ${i.db_user}`, `<p>The current password stops working for new connections.</p>
       <label>Password <span class="hint">empty = generate one</span><input name="pw" type="password" minlength="8" autocomplete="new-password"></label>`,
       'Change password', async f => {
         const r = await api('POST', `/api/instances/${i.name}/password`, { password: f.pw.value });
@@ -299,13 +344,81 @@ const acts = {
       <label>Type <span class="mono">${x(i.name)}</span> to confirm<input name="confirm" required autocomplete="off"></label>`,
       'Delete permanently', async f => { await api('DELETE', `/api/instances/${i.name}`, { confirm: f.confirm.value }); note(i.name + ' deleted'); }, 'dan');
   },
+  'master-new'() { masterForm(null); },
+  'master-edit'(_, name) { masterForm(master(name)); },
+  async 'master-sync'(_, name) {
+    const m = master(name);
+    if (m.last_run) return dialog(`Sync ${name}`, `<label>What to copy<select name="mode"><option value="">Changed tables (recommended)</option><option value="full">Every table</option></select></label>`,
+      'Start', async f => { await api('POST', `/api/masters/${name}/sync`, { mode: f.mode.value }); });
+    await api('POST', `/api/masters/${name}/sync`); note('Sync started'); load();
+  },
+  async 'master-stop'(_, name) { await api('POST', `/api/masters/${name}/stop`); note('Stopping the sync'); load(); },
+  async 'master-test'(_, name) {
+    note('Connecting...');
+    const r = await api('POST', `/api/masters/${name}/test`);
+    note(`Server reached: ${r.version}. ${r.problem ? r.problem + '.' : 'The login is checked by the next sync.'}`);
+  },
+  async 'master-log'(_, name) {
+    const r = await api('GET', '/api/logs/' + encodeURIComponent(master(name).log));
+    dialog(`Last sync of ${name}`, `<div class="secret mono">${x(r.lines.join('\n')) || 'Empty'}</div>`, 'Close');
+  },
+  'master-reset'(_, name) {
+    dialog('Use the values in .env?', '<p>The changes made here for this master are discarded. Its mirror is kept.</p>', 'Use .env',
+      async () => { await api('DELETE', `/api/masters/${name}`, { confirm: name }); });
+  },
+  'master-delete'(_, name) {
+    dialog(`Delete master ${name}?`, `<p><strong>Its mirror and backups on this server are deleted.</strong> The production server is not touched.</p>
+      <label>Type <span class="mono">${x(name)}</span> to confirm<input name="confirm" required autocomplete="off"></label>`,
+      'Delete permanently', async f => { await api('DELETE', `/api/masters/${name}`, { confirm: f.confirm.value }); note(name + ' deleted'); }, 'dan');
+  },
   'user-new'() { userForm(null); },
   'user-edit'(_, name) { userForm(data.users.find(u => u.name === name)); },
   'user-delete'(_, name) {
-    dialog(`Delete user ${name}?`, '<p>They can no longer sign in here. Instances and MySQL logins are not changed.</p>', 'Delete user',
+    dialog(`Delete user ${name}?`, '<p>They can no longer sign in here. Instances and database logins are not changed.</p>', 'Delete user',
       async () => { await api('DELETE', '/api/users/' + encodeURIComponent(name)); }, 'dan');
   },
 };
+const master = name => data.masters.find(m => m.name === name);
+function masterForm(m) {
+  const o = data.master_options, env = m && m.name === 'default', v = m || { engine: 'mysql', port: 3306, parallel: 4, detect: 'stats', full_hour: 2, memory: '1G', schedule: 120 };
+  const opts = (list, cur, text = t => t) => list.map(t => `<option value="${x(t)}" ${String(t) === String(cur ?? '') ? 'selected' : ''}>${x(text(t))}</option>`).join('');
+  const varName = n => 'MASTER_' + (n || '<NAME>').toUpperCase().replace(/-/g, '_') + '_PASSWORD';
+  dialog(m ? `Edit master ${m.name}` : 'New master', `
+    ${m ? '' : `<label>Name <span class="hint">lowercase letters, digits, dashes; cannot be changed later</span><input name="mname" required pattern="[a-z][a-z0-9\\-]{0,30}"></label>
+      <label>Type<select name="engine">${opts(Object.keys(o.images), 'mysql', t => ENGINE[t])}</select></label>
+      <label>Version of the copy <span class="hint">same as the server or newer</span><select name="version"></select></label>`}
+    <label>Label <span class="hint">optional</span><input name="label" maxlength="80" value="${x(v.label)}"></label>
+    <label>Host<input name="host" required value="${x(v.host)}" autocomplete="off"></label>
+    <label>Port<input name="port" type="number" min="1" max="65535" required value="${v.port}"></label>
+    <label>User <span class="hint">a read-only account</span><input name="muser" required value="${x(v.user)}" autocomplete="off"></label>
+    <p class="hint">The password is not entered here. Put it in the .env file on the server as <span class="mono" id="pwVar">${x(m ? m.password_var : varName(''))}</span></p>
+    <label>SSL<select name="ssl"></select></label>
+    ${env ? '' : `<label>Sync<select name="every">${opts(o.schedules, v.schedule, every)}</select></label>
+      <label>Memory of the mirror<input name="memory" required value="${x(v.memory)}" pattern="[1-9][0-9]*[MG]"></label>`}
+    <label>Databases to skip <span class="hint">regular expression, for example test_.*|old_erp</span><input name="xdb" value="${x(v.exclude_dbs)}"></label>
+    <label>Tables to skip <span class="hint">db.table</span><input name="xtbl" value="${x(v.exclude_tables)}"></label>
+    <label>Tables to copy without rows <span class="hint">db.table</span><input name="sonly" value="${x(v.schema_only)}"></label>
+    <label>Tables copied at once<input name="parallel" type="number" min="1" max="32" required value="${v.parallel}"></label>
+    <label>Find changes by<select name="detect"><option value="stats">Table statistics (fast)</option><option value="checksum" ${v.detect === 'checksum' ? 'selected' : ''}>Checksums (exact, reads every row)</option></select></label>
+    <label>Hour of the daily full sync <span class="hint">0 to 23, empty = never</span><input name="hour" type="number" min="0" max="23" value="${x(v.full_hour)}"></label>`,
+    'Save', async f => {
+      const d = { label: f.label.value, host: f.host.value.trim(), port: +f.port.value, user: f.muser.value, ssl_mode: f.ssl.value,
+        exclude_dbs: f.xdb.value, exclude_tables: f.xtbl.value, schema_only: f.sonly.value, parallel: +f.parallel.value,
+        detect: f.detect.value, full_hour: f.hour.value === '' ? '' : +f.hour.value };
+      if (!env) Object.assign(d, { schedule: +f.every.value, memory: f.memory.value });
+      if (!m) Object.assign(d, { name: f.mname.value, engine: f.engine.value, version: f.version.value });
+      const r = await (m ? api('PATCH', `/api/masters/${m.name}`, d) : api('POST', '/api/masters', d));
+      note('Saved. ' + (r.problem || ''));
+    });
+  const f = $('dlgForm'), perEngine = () => {
+    const engine = m ? m.engine : f.engine.value;
+    f.ssl.innerHTML = opts(o.ssl_modes[engine], v.ssl_mode, t => ({ '': 'If available', DISABLED: 'Off', REQUIRED: 'Required',
+      VERIFY_CA: 'Required, check the certificate', VERIFY_IDENTITY: 'Required, check the certificate and host name' })[t]);
+    if (!m) f.version.innerHTML = opts(o.images[engine], o.images[engine][0]);
+  };
+  perEngine();
+  if (!m) { f.engine.onchange = perEngine; f.mname.oninput = () => $('pwVar').textContent = varName(f.mname.value); }
+}
 function userForm(u) {
   dialog(u ? `Edit ${u.name}` : 'New user', `
     ${u ? '' : '<label>Username<input name="uname" required pattern="[a-z0-9][a-z0-9._\\-]{0,30}" autocomplete="off"></label>'}
