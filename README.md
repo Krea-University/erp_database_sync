@@ -45,7 +45,8 @@ Remote MySQL  (read-only user erp_sync_ro)
 ```
 
 Every run also:
-- drops local tables/views deleted on production (capped by `SYNC_DROP_MAX`)
+- drops local tables, views, routines and events deleted on production (capped by `SYNC_DROP_MAX`;
+  if production lists no routines or no events at all, those are kept)
 - refreshes views / routines / events of databases whose definitions changed
 - runs `ANALYZE TABLE` on every restored table (accurate stats → good query plans)
 - retries any table that failed in the previous run
@@ -62,7 +63,7 @@ exist in the local mirror at all.
 | Value | How | Cost on production |
 |---|---|---|
 | `stats` (default) | `CREATE_TIME`, `UPDATE_TIME`, row estimate, data length, `AUTO_INCREMENT` from `information_schema` | Instant |
-| `checksum` | `CHECKSUM TABLE` — exact | Reads every row of each non-schema-only table |
+| `checksum` | `CHECKSUM TABLE` — exact (falls back to `stats` for a table whose checksum fails) | Reads every row of each non-schema-only table |
 
 > `stats` can, rarely, miss an UPDATE-only change on a table MySQL evicted from its cache
 > (e.g. after a production restart) — the daily full sync catches that. With `checksum`
@@ -117,13 +118,15 @@ erp_database_sync/
 ├── .env.example              ← template — copy this to .env
 ├── docker-compose.yml        ← local MySQL service
 ├── mysql/
-│   └── my.cnf                ← MySQL settings (timezone, sql_mode, etc.)
+│   ├── my.cnf                ← MySQL settings (timezone, sql_mode, etc.)
+│   └── mariadb.cnf           ← the same for MariaDB mirrors and instances
 ├── setup.sh                  ← one-time bootstrap (MySQL + cron)
 ├── sync.sh                   ← incremental / full sync (called by cron)
 ├── sql/
 │   └── create_sync_readonly_user.sql  ← read-only production account
 ├── state/                    ← fingerprints + run history (created by sync.sh)
 ├── api.py                    ← web dashboard + REST API
+├── masters.py                ← the production servers to mirror (MySQL / MariaDB)
 ├── instances.py              ← extra SQL instances, one port each
 ├── instances_api.py          ← their API, logins and refresh schedule
 ├── web/instances.html        ← the Instances page
@@ -207,6 +210,7 @@ by IP — Cloud SQL's server certificate is issued to `project:instance`, not th
 |---|---|
 | `MYSQL_ROOT_PASSWORD` | Local MySQL root password |
 | `MYSQL_LOCAL_PORT` | Host port for local MySQL (default `3306`) |
+| `MYSQL_BIND_ADDRESS` | `0.0.0.0` (default) = reachable from the network, `127.0.0.1` = this server only |
 | `MYSQL_USERS_JSON` | JSON array of extra users to create (see below) |
 
 ### Sync Schedule
@@ -220,7 +224,7 @@ by IP — Cloud SQL's server certificate is issued to `project:instance`, not th
 |---|---|
 | `SYNC_INTERVAL_HOURS=2` | `0 */2 * * *` — every 2 hours |
 | `SYNC_INTERVAL_HOURS=3` | `0 */3 * * *` — every 3 hours |
-| `SYNC_CRON_OVERRIDE="30 1,4,7 * * *"` | uses exact expression (quotes required — `.env` is sourced by bash) |
+| `SYNC_CRON_OVERRIDE="30 1,4,7 * * *"` | uses exact expression  |
 | `SYNC_CRON_OVERRIDE="*/30 * * * *"` | every 30 min — practical now that syncs are incremental |
 
 > After changing the schedule, re-run `./setup.sh` (or edit `crontab -e`) to re-register the cron line.
@@ -259,15 +263,17 @@ by IP — Cloud SQL's server certificate is issued to `project:instance`, not th
 
 | Variable | Default | Description |
 |---|---|---|
-| `API_TOKEN` | — | Secret token required to log in to the dashboard |
+| `API_TOKEN` | — | Secret token required to log in to the dashboard. The example value is refused; generate one with `openssl rand -hex 24` |
 | `API_PORT` | `8080` | Port the dashboard listens on |
 
 ### MySQL Users JSON
 
+`setup.sh` creates these users and sets their passwords to the values here each time it runs.
+
 ```env
 MYSQL_USERS_JSON='[
-  {"user":"app_user",  "password":"AppP@ssw0rd!",  "host":"%",        "privileges":"ALL PRIVILEGES"},
-  {"user":"readonly",  "password":"R3adOnly#2024",  "host":"localhost", "privileges":"SELECT"}
+  {"user":"app_user",  "password":"<PASSWORD_1>",  "host":"%",        "privileges":"ALL PRIVILEGES"},
+  {"user":"readonly",  "password":"<PASSWORD_2>",  "host":"localhost", "privileges":"SELECT"}
 ]'
 ```
 
@@ -363,9 +369,42 @@ Open `http://<server-ip>:8080` in a browser and enter your `API_TOKEN` to connec
 
 ```bash
 # Example — disable cron via curl
-curl -X POST http://10.10.3.44:8080/api/cron/disable \
-     -H "X-API-Token: ERP@Sync#2026!"
+curl -X POST http://<server-ip>:8080/api/cron/disable \
+     -H "X-API-Token: <API_TOKEN>"
 ```
+
+---
+
+## Masters (several production servers)
+
+A master is a production server that is mirrored here. `PROD_DB_*` in `.env` is the master called
+`default`. Add more on `http://<server-ip>:8080/instances` → **Masters** → **New master**.
+
+| Setting | Where |
+|---|---|
+| Type (MySQL or MariaDB), host, port, user, SSL mode, filters, schedule, memory | UI |
+| Password | `.env` only: `MASTER_<NAME>_PASSWORD`, e.g. `MASTER_EXAM_2026_PASSWORD` for `exam-2026` |
+| Certificates (if needed) | `.env` only: `MASTER_<NAME>_SSL_CA`, `_SSL_CERT`, `_SSL_KEY` |
+
+1. Create the read-only account on the production server (`sql/create_sync_readonly_user.sql`)
+2. **New master** in the UI. It shows the exact variable name for the password
+3. Add that variable to `.env` on the server. No restart is needed
+4. **Test**, then **Sync**. The first sync downloads the database image and copies everything
+5. **New instance** and choose the master. The instance runs the same engine and version as the master's mirror
+
+Good to know:
+
+- Every master has its own mirror container (`erp_mirror_<name>`), so plan disk and memory for it. Its port is
+  not published; only instances are reachable from the network.
+- Masters added in the UI are synced by the dashboard service, on the schedule set there. `default` keeps its cron job.
+- Editing `default` in the UI overrides `.env` for everything but the password. **Use .env** undoes that.
+- Type and version cannot change later. To move to a different server, create a new master: databases that exist
+  only on the old server would stay in the mirror.
+- MySQL mirrors run 8.0. MariaDB mirrors run 10.6, 10.11, 11.4 or 11.8; choose the server's version or newer.
+- MariaDB instances are filled from a dump, because MariaDB has no `CLONE`, so a refresh takes longer than with MySQL.
+  Their users have full rights in every copied database, but cannot create new databases.
+
+From the shell: `.venv/bin/python masters.py list` and `.venv/bin/python masters.py sync <name> [full]`.
 
 ---
 
@@ -375,7 +414,7 @@ Replaces running one VM per team. Each instance is a separate MySQL container wi
 port, data and login, so people can change data without affecting each other.
 
 ```
-Production ──sync.sh──▶ mirror (mysql_local :3306) ──clone──▶ finance :3310
+Production ──sync.sh──▶ mirror (one per master) ─────copy───▶ finance :3310
                                                    ├────────▶ hr      :3311
                                                    └────────▶ ...
 ```
@@ -383,9 +422,10 @@ Production ──sync.sh──▶ mirror (mysql_local :3306) ──clone──�
 Production is still read only once per sync; instances are copied from the mirror on this server.
 
 1. Run at least one sync, then restart the dashboard: `./start_api.sh restart`
-2. Open `http://<server-ip>:8080/instances` and sign in with *Use admin token* (`API_TOKEN`)
-3. **New instance**: pick a name and port. The MySQL password is shown once.
-4. **New user** (optional): give someone a login that manages only the instances you select
+2. Open `http://<server-ip>:8080/instances` and click *I am the administrator*. Paste the `API_TOKEN` from `.env`
+3. **New instance**: pick a name, a master and a port. The database password is shown once.
+4. **New user** (optional): give someone a username and password that manage only the instances you select.
+   There is no default username or password
 
 | Action | Who | Effect |
 |---|---|---|
@@ -393,7 +433,7 @@ Production is still read only once per sync; instances are copied from the mirro
 | Refresh | Admin, assigned user | **Erases all changes in the instance** and copies the mirror again. Can be cancelled while it waits for a sync |
 | Schedule | Admin, assigned user | Manual (default), daily or weekly refresh. Skipped while disabled, or if it cannot start within an hour (server off, mirror busy) |
 | Password | Admin, assigned user | New MySQL password for the instance |
-| Create, edit, delete, users | Admin | Delete also removes the data |
+| Create, edit, delete, masters, users | Admin | Delete also removes the data |
 
 Good to know:
 

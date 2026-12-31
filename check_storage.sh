@@ -17,19 +17,13 @@ warn()   { echo -e "  ${YELLOW}⚠  $*${RESET}"; }
 ok()     { echo -e "  ${GREEN}✔  $*${RESET}"; }
 
 # ── Load .env ─────────────────────────────────────────────────────────────────
-BACKUP_DIR="${SCRIPT_DIR}/backups"
-LOG_DIR="${SCRIPT_DIR}/logs"
-MYSQL_ROOT_PASSWORD=""
+BACKUP_DIR=""; LOG_DIR=""; MYSQL_ROOT_PASSWORD=""
 MYSQL_CONTAINER="mysql_local"
-
-if [[ -f "${SCRIPT_DIR}/.env" ]]; then
-  while IFS= read -r line; do
-    if   [[ "$line" =~ ^BACKUP_DIR=(.+)$ ]];          then BACKUP_DIR="${BASH_REMATCH[1]//\'/}"
-    elif [[ "$line" =~ ^LOG_DIR=(.+)$ ]];              then LOG_DIR="${BASH_REMATCH[1]//\'/}"
-    elif [[ "$line" =~ ^MYSQL_ROOT_PASSWORD=(.+)$ ]];  then MYSQL_ROOT_PASSWORD="${BASH_REMATCH[1]//\'/}"
-    fi
-  done < "${SCRIPT_DIR}/.env"
-fi
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/env_loader.sh"
+load_env_file "${SCRIPT_DIR}/.env" || true
+BACKUP_DIR="${BACKUP_DIR:-${SCRIPT_DIR}/backups}"
+LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
 
 echo -e "${BOLD}"
 echo "╔══════════════════════════════════════════════════╗"

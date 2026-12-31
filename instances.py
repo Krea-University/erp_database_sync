@@ -2,9 +2,11 @@
 """
 instances.py  –  Several writable MySQL instances on one server, one port each
 
-Production is synced once, into the mirror container (mysql_local). Every
-instance is its own container + volume and is refreshed from that mirror with
-MySQL's CLONE, so extra instances put no load on production.
+Every master (production server, see masters.py) is synced once, into its own
+mirror container; the one from .env goes to mysql_local. An instance is its own
+container + volume, runs the same engine as its master, and is refreshed from
+that master's mirror: MySQL with CLONE, MariaDB with a dump. Extra instances put
+no load on production.
 
 A refresh REPLACES everything in the instance, including its users' changes.
 
@@ -26,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 
@@ -35,13 +38,17 @@ except ImportError:          # Windows: importable (tests), but locks are no-ops
     fcntl = None
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
-MIRROR     = "mysql_local"
+MIRROR     = "mysql_local"      # mirror of the default master; docker-compose.yml creates it
+DEFAULT    = "default"          # the master configured with PROD_DB_* in .env
+ENGINES    = ("mysql", "mariadb")
+SYSTEM_DBS = "('mysql','sys','performance_schema','information_schema')"
 NETWORK    = "erp_instances"
 LABEL      = "erp.instance"
 CLONE_USER = "erp_clone_tmp"
 SCHEDULED  = "@schedule"        # job trigger; '@' cannot start a username
 STALLED_AFTER = 900             # give up on a copy that has not moved for 15 minutes
 LOAD_TIMEOUT  = 2 * 3600        # per batch of non-InnoDB tables
+DUMP_TIMEOUT  = 12 * 3600       # whole copy of a MariaDB mirror
 
 NAME_RE    = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 DB_USER_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
@@ -84,6 +91,19 @@ def env_value(key, default=""):
         for esc in ('\\$', '\\"', '\\`', '\\\\'):
             val = val.replace(esc, esc[1])
     return val or default
+
+
+EXAMPLE_TOKENS = {"change_me_strong_token", "ERP@Sync#2026!"}      # published in this repository
+
+
+def token_problem():
+    """Why API_TOKEN cannot be used, or None."""
+    token = env_value("API_TOKEN")
+    if not token:
+        return "API_TOKEN is not set in .env on the server"
+    if token in EXAMPLE_TOKENS:
+        return "API_TOKEN in .env is still the published example. Set your own value to sign in."
+    return None
 
 
 STATE_DIR = pathlib.Path(env_value("STATE_DIR") or SCRIPT_DIR / "state")
@@ -138,13 +158,73 @@ def edit_json(path, default):
         write_json(path, data)
 
 
-def sync_lock_path():
-    return STATE_DIR / "sync.lock"      # the lock sync.sh takes
+# ── Masters: what instances need to know (everything else is in masters.py) ───
+def load_masters():
+    return read_json(STATE_DIR / "masters.json", {})
 
 
-def mirror_busy():
-    with file_lock(sync_lock_path(), wait=False) as got:
+def engine_of(master=DEFAULT):
+    if master == DEFAULT:
+        return "mysql"
+    m = load_masters().get(master)
+    if m is None:
+        raise InstanceError(f"No such master: {master}", 404)
+    return m["engine"]
+
+
+def mirror(master=DEFAULT):
+    """The container that holds the copy of this master."""
+    return MIRROR if master == DEFAULT else f"erp_mirror_{master}"
+
+
+def master_state(master=DEFAULT):
+    """Where sync.sh keeps its state for this master."""
+    return STATE_DIR if master == DEFAULT else STATE_DIR / "masters" / master
+
+
+def master_of(inst):
+    return inst.get("master", DEFAULT)
+
+
+def sync_lock_path(master=DEFAULT):
+    return master_state(master) / "sync.lock"      # the lock sync.sh takes
+
+
+def mirror_busy(master=DEFAULT):
+    with file_lock(sync_lock_path(master), wait=False) as got:
         return not got
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def current_run(state_dir):
+    """Progress of the sync that is running now, or None."""
+    state_dir = pathlib.Path(state_dir)
+    try:
+        cur = json.loads((state_dir / "current.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not cur or not _pid_alive(cur.get("pid")):
+        return None
+    ok = failed = 0
+    with contextlib.suppress(OSError), \
+            open(state_dir / "current_results.tsv", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            ok += line.startswith("OK")
+            failed += line.startswith("FAIL")
+    elapsed = int(time.time() - cur.get("started_epoch", time.time()))
+    done, total = ok + failed, cur.get("total", 0)
+    eta = int(elapsed / done * (total - done)) if cur.get("phase") == "copying" and done else None
+    cur.update({"done": done, "ok": ok, "failed": failed, "elapsed_s": elapsed, "eta_s": eta})
+    return cur
 
 
 # ── Docker / MySQL helpers ────────────────────────────────────────────────────
@@ -183,8 +263,12 @@ def root_env():
     return {**os.environ, "MYSQL_PWD": pw}
 
 
+# MariaDB images have no "mysql" command any more, MySQL images have no "mariadb"
+CLIENT = ["sh", "-c", 'exec "$(command -v mariadb || command -v mysql)" "$@"', "sh"]
+
+
 def _mysql_cmd(cont, *extra):
-    return ["docker", "exec", "-i", "-e", "MYSQL_PWD", cont, "mysql", "-uroot",
+    return ["docker", "exec", "-i", "-e", "MYSQL_PWD", cont, *CLIENT, "-uroot",
             "--batch", "--skip-column-names", "--default-character-set=utf8mb4", *extra]
 
 
@@ -218,7 +302,7 @@ def wait_ready(cont, seconds=180):
     end = time.time() + seconds
     while time.time() < end:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            r = subprocess.run(["docker", "exec", "-e", "MYSQL_PWD", cont, "mysql", "-h127.0.0.1",
+            r = subprocess.run(["docker", "exec", "-e", "MYSQL_PWD", cont, *CLIENT, "-h127.0.0.1",
                                 "--protocol=tcp", "-uroot", "-e", "SELECT 1"],
                                capture_output=True, env=root_env(), timeout=30)
             # Any answer from the server will do: "access denied" and "account is locked"
@@ -235,6 +319,12 @@ def wait_ready(cont, seconds=180):
 def password_hash(password):
     """mysql_native_password hash, so the clear text never has to be stored."""
     return "*" + hashlib.sha1(hashlib.sha1(password.encode()).digest()).hexdigest().upper()
+
+
+def identified(engine, hashed):
+    """The IDENTIFIED clause for a mysql_native_password hash."""
+    return (f"IDENTIFIED VIA mysql_native_password USING '{hashed}'" if engine == "mariadb"
+            else f"IDENTIFIED WITH mysql_native_password AS '{hashed}'")
 
 
 # ── Registry ──────────────────────────────────────────────────────────────────
@@ -256,7 +346,7 @@ def update(name, **changes):
 
 
 def reserved_ports():
-    ports = {3307: "MariaDB"}
+    ports = {}
     for key, default, what in (("MYSQL_LOCAL_PORT", "3306", "the mirror"), ("API_PORT", "8080", "the dashboard")):
         with contextlib.suppress(ValueError):
             ports[int(env_value(key, default))] = what
@@ -327,13 +417,17 @@ def check_schedule(s):
     return out
 
 
-def create(name, port, label="", db_user="", db_password="", memory="512M", schedule=None):
+def create(name, port, label="", db_user="", db_password="", memory="512M", schedule=None,
+           master=DEFAULT):
     """Register an instance and start building it. Returns the password to show once."""
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise InstanceError("Name must be 1-31 lowercase letters, digits or dashes")
     db_user = db_user or name.replace("-", "_")
     if not isinstance(db_user, str) or not DB_USER_RE.fullmatch(db_user) or db_user.lower() in RESERVED_DB_USERS:
         raise InstanceError("MySQL user must be 1-32 letters, digits or underscores, and not root")
+    if not isinstance(master, str):
+        raise InstanceError("Master must be a name")
+    engine_of(master)                    # raises if there is no such master
     if not isinstance(label, str):
         raise InstanceError("Label must be text")
     password = check_password(db_password) if db_password else secrets.token_urlsafe(12)
@@ -346,7 +440,8 @@ def create(name, port, label="", db_user="", db_password="", memory="512M", sche
         # A leftover volume could hold somebody's data; never adopt it silently
         if docker("volume", "inspect", volume(name), check=False)[0] == 0:
             raise InstanceError(f"Docker volume {volume(name)} already exists. Remove it or pick another name.", 409)
-        reg[name] = {"port": port, "label": label.strip()[:80], "db_user": db_user,
+        engine_of(master)                # it may have been deleted meanwhile
+        reg[name] = {"port": port, "master": master, "label": label.strip()[:80], "db_user": db_user,
                      "db_hash": password_hash(password), "memory": memory, "schedule": schedule,
                      "schedule_set": time.time(), "disabled_by": None,
                      "created": time.time(), "last_refresh": None, "ready": False}
@@ -372,15 +467,15 @@ def is_running(name):
     return states().get(name) == "running"
 
 
-def mirror_image():
-    code, out = docker("inspect", "-f", "{{.State.Running}}|{{.Image}}", MIRROR, check=False)
+def mirror_image(master=DEFAULT):
+    code, out = docker("inspect", "-f", "{{.State.Running}}|{{.Image}}", mirror(master), check=False)
     if code != 0 or not out.startswith("true|"):
-        raise InstanceError(f"The mirror ({MIRROR}) is not running", 409)
+        raise InstanceError(f"The mirror of master '{master}' ({mirror(master)}) is not running", 409)
     return out.split("|", 1)[1]
 
 
-def _config_tar():
-    data = (SCRIPT_DIR / "mysql" / "my.cnf").read_bytes().replace(b"\r\n", b"\n")
+def _config_tar(engine):
+    data = (SCRIPT_DIR / "mysql" / ("mariadb.cnf" if engine == "mariadb" else "my.cnf")).read_bytes().replace(b"\r\n", b"\n")
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         info = tarfile.TarInfo("custom.cnf")
@@ -401,33 +496,39 @@ def remove_containers(name):
         docker("rm", cont)
 
 
-def build_container(name, inst, image, start=True, public=True):
-    """Put a fresh container around the instance's volume, replacing any it has."""
+def create_container(target, build, options, image, engine, server_options):
     if docker("network", "inspect", NETWORK, check=False)[0] != 0:
         docker("network", "create", NETWORK)
-    remove_containers(name)
-    target, build = container(name) if public else staging(name), f"{container(name)}_build"
-    access = (["--restart", "unless-stopped", "-p", f"0.0.0.0:{inst['port']}:3306"] if public
-              else ["--restart", "no"])
     try:
         subprocess.run(
-            ["docker", "create", "--name", build, "--label", f"{LABEL}={name}", "--network", NETWORK, *access,
-             "-v", f"{volume(name)}:/var/lib/mysql",
+            ["docker", "create", "--name", build, "--network", NETWORK, *options,
              "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_ROOT_HOST=localhost",
-             "-e", "MYSQL_INITDB_SKIP_TZINFO=1", "-e", "TZ=Asia/Kolkata", image,
-             f"--innodb-buffer-pool-size={inst['memory']}",
-             # Unlike the mirror, users' edits here cannot be re-synced: keep crash safety
-             "--innodb-doublewrite=ON", "--innodb-flush-log-at-trx-commit=1",
-             "--loose-innodb-redo-log-capacity=512M", "--partial-revokes=ON"],
+             "-e", "MYSQL_INITDB_SKIP_TZINFO=1", "-e", "TZ=Asia/Kolkata", image, *server_options],
             check=True, capture_output=True, timeout=120,
             env={**os.environ, "MYSQL_ROOT_PASSWORD": root_env()["MYSQL_PWD"]})
-        docker("cp", "-", f"{build}:/etc/mysql/conf.d/", data=_config_tar())
+        docker("cp", "-", f"{build}:/etc/mysql/conf.d/", data=_config_tar(engine))
         # It gets its real name only when complete, so a half-built one is never used
         docker("rename", build, target)
     except subprocess.CalledProcessError as e:
         raise InstanceError(f"Could not create the container: {e.stderr.decode('utf-8', 'replace').strip()}", 500)
     except subprocess.TimeoutExpired:
         raise InstanceError("Docker did not create the container in time", 504)
+
+
+def build_container(name, inst, image, start=True, public=True):
+    """Put a fresh container around the instance's volume, replacing any it has."""
+    engine = engine_of(master_of(inst))
+    remove_containers(name)
+    target, build = container(name) if public else staging(name), f"{container(name)}_build"
+    access = (["--restart", "unless-stopped", "-p", f"0.0.0.0:{inst['port']}:3306"] if public
+              else ["--restart", "no"])
+    # Unlike the mirror, users' edits here cannot be re-synced: keep crash safety
+    server = [f"--innodb-buffer-pool-size={inst['memory']}", "--innodb-doublewrite=ON",
+              "--innodb-flush-log-at-trx-commit=1"]
+    if engine == "mysql":
+        server += ["--loose-innodb-redo-log-capacity=512M", "--partial-revokes=ON"]
+    create_container(target, build, ["--label", f"{LABEL}={name}", *access, "-v", f"{volume(name)}:/var/lib/mysql"],
+                     image, engine, server)
     if start:
         docker("start", target)
 
@@ -437,7 +538,7 @@ def usable_image(inst):
     image = inst.get("image")
     if image and docker("image", "inspect", image, check=False)[0] == 0:
         return image
-    return mirror_image()
+    return mirror_image(master_of(inst))
 
 
 def apply_account(cont, inst):
@@ -446,14 +547,32 @@ def apply_account(cont, inst):
     Locked rather than dropped: views and routines still need their definer accounts.
     """
     user = inst["db_user"]
+    if engine_of(master_of(inst)) == "mariadb":
+        return _apply_account_mariadb(cont, user, inst["db_hash"])
     out = [f"DROP USER IF EXISTS '{CLONE_USER}'@'%';", f"DROP USER IF EXISTS {q(user)}@'%';"]
     for u, h in sql(cont, "SELECT user, host FROM mysql.user;"):
         if u.startswith("mysql.") or (u, h) in (("root", "localhost"), (user, "%"), (CLONE_USER, "%")):
             continue
         out.append(f"ALTER USER {q(u)}@{q(h)} ACCOUNT LOCK;")
-    out += [f"CREATE USER {q(user)}@'%' IDENTIFIED WITH mysql_native_password AS '{inst['db_hash']}';",
+    out += [f"CREATE USER {q(user)}@'%' {identified('mysql', inst['db_hash'])};",
             f"GRANT {SCHEMA_PRIVS}, PROCESS, SHOW DATABASES ON *.* TO {q(user)}@'%';",
             f"REVOKE {SCHEMA_PRIVS} ON mysql.* FROM {q(user)}@'%';"]
+    sql(cont, "\n".join(out))
+
+
+def _apply_account_mariadb(cont, user, hashed):
+    # MariaDB cannot take back rights on one schema, so rights are given per database
+    # and never on the mysql schema. New databases therefore need an administrator.
+    out = [f"DROP USER IF EXISTS {q(user)}@'%';"]
+    for u, h in sql(cont, "SELECT user, host FROM mysql.global_priv WHERE IFNULL(JSON_VALUE(priv, '$.is_role'), 0) = 0;"):
+        if u not in ("mariadb.sys", "PUBLIC") and (u, h) not in (("root", "localhost"), (user, "%")):
+            out.append(f"ALTER USER {q(u)}@{q(h)} ACCOUNT LOCK;")
+    out += [f"CREATE USER {q(user)}@'%' {identified('mariadb', hashed)};",
+            f"GRANT PROCESS, SHOW DATABASES ON *.* TO {q(user)}@'%';"]
+    for (db,) in sql(cont, f"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN {SYSTEM_DBS};"):
+        # _ and % are wildcards in the database part of a GRANT
+        pattern = ident(db.replace("_", "\\_").replace("%", "\\%"))
+        out.append(f"GRANT {SCHEMA_PRIVS} ON {pattern}.* TO {q(user)}@'%';")
     sql(cont, "\n".join(out))
 
 
@@ -488,7 +607,7 @@ def set_password(name, password=""):
             raise InstanceError("Enable the instance first", 409)
         hashed = password_hash(password)
         sql(container(name), f"ALTER USER {q(inst['db_user'])}@'%' "
-                             f"IDENTIFIED WITH mysql_native_password AS '{hashed}';")
+                             f"{identified(engine_of(master_of(inst)), hashed)};")
         update(name, db_hash=hashed)
     return password
 
@@ -636,7 +755,7 @@ def refresh(name, trigger="manual"):
                 why = cancelled()
                 if why:
                     break
-                with file_lock(sync_lock_path(), wait=False) as got:     # never during a sync
+                with file_lock(sync_lock_path(master_of(get(name))), wait=False) as got:     # never during a sync
                     if got:
                         with file_lock(f"{cancel_flag(name)}.lock"):
                             why = cancelled()
@@ -659,12 +778,12 @@ def refresh(name, trigger="manual"):
             return False
 
 
-def mirror_problem():
+def mirror_problem(master=DEFAULT):
     """Why the mirror may hold half-copied tables, or None. Call with the sync lock held."""
-    if (STATE_DIR / "current.json").exists():       # sync.sh removes it whenever it ends normally
+    if (master_state(master) / "current.json").exists():       # sync.sh removes it whenever it ends normally
         return "The last sync was interrupted"
     try:
-        lines = (STATE_DIR / "history.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = (master_state(master) / "history.jsonl").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return None
     for line in reversed(lines):
@@ -681,12 +800,13 @@ def mirror_problem():
 
 
 def _refresh(name, inst, phase):
-    image = mirror_image()
-    problem = mirror_problem()
+    master = master_of(inst)
+    image = mirror_image(master)
+    problem = mirror_problem(master)
     if problem:
         raise InstanceError(f"{problem}, so the mirror may be incomplete. Run a successful sync first. "
                             "Nothing was changed.")
-    size, tables = sql(MIRROR, """
+    size, tables = sql(mirror(master), """
         SELECT IFNULL(SUM(DATA_LENGTH + INDEX_LENGTH), 0), COUNT(*) FROM information_schema.TABLES
         WHERE TABLE_TYPE = 'BASE TABLE'
           AND TABLE_SCHEMA NOT IN ('mysql','sys','performance_schema','information_schema');""")[0]
@@ -713,6 +833,8 @@ def _refresh(name, inst, phase):
 
 
 def _fill(name, inst, cont, size, phase):
+    master = master_of(inst)
+    source = mirror(master)
     wait_ready(cont)
     free_kb = int(docker("exec", cont, "df", "-Pk", "/var/lib/mysql").splitlines()[-1].split()[3])
     used_kb = int(docker("exec", cont, "du", "-sk", "/var/lib/mysql", timeout=300).split()[0])
@@ -720,38 +842,97 @@ def _fill(name, inst, cont, size, phase):
         raise InstanceError(f"Not enough disk space: the copy needs about {size * 1.15 / 1024**3:.1f} GB. "
                             "Nothing was changed.")
 
-    if NETWORK not in docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", MIRROR):
-        docker("network", "connect", "--alias", MIRROR, NETWORK, MIRROR)
-    for c in (MIRROR, cont):
+    if engine_of(master) == "mariadb":
+        phase("copying", percent=0)
+        update(name, ready=False)
+        _copy_dump(source, cont, size, phase)
+        phase("setting up the login")
+        apply_account(cont, inst)
+        return
+
+    if NETWORK not in docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", source):
+        docker("network", "connect", "--alias", source, NETWORK, source)
+    for c in (source, cont):
         if not sql(c, "SELECT 1 FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'clone';"):
             sql(c, "INSTALL PLUGIN clone SONAME 'mysql_clone.so';")
 
     secret = secrets.token_hex(24)
     try:
-        sql(MIRROR, f"""
+        sql(source, f"""
             DROP USER IF EXISTS '{CLONE_USER}'@'%';
             CREATE USER '{CLONE_USER}'@'%' IDENTIFIED WITH mysql_native_password BY '{secret}';
             GRANT BACKUP_ADMIN ON *.* TO '{CLONE_USER}'@'%';""")
         phase("copying", percent=0)
         update(name, ready=False)                   # CLONE starts by dropping the old data
-        _clone(cont, secret, phase)
+        _clone(source, cont, secret, phase)
     finally:
         # Must not hide why the copy failed. A leftover user has a random password
         # and is dropped by the next refresh.
         with contextlib.suppress(InstanceError):
-            sql(MIRROR, f"DROP USER IF EXISTS '{CLONE_USER}'@'%';")
+            sql(source, f"DROP USER IF EXISTS '{CLONE_USER}'@'%';")
 
     phase("setting up the login")
     wait_ready(cont)
     apply_account(cont, inst)
-    _copy_other_engines(cont, phase)
+    _copy_other_engines(source, cont, phase)
 
 
-def _clone(cont, secret, phase):
-    sql(cont, f"SET GLOBAL clone_valid_donor_list = '{MIRROR}:3306';")
+def _copy_dump(source, cont, size, phase):
+    """MariaDB has no CLONE: stream one consistent dump of the mirror into the instance."""
+    listing = f"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN {SYSTEM_DBS};"
+    old, dbs = [r[0] for r in sql(cont, listing)], [r[0] for r in sql(source, listing)]
+    if old:
+        sql(cont, "SET foreign_key_checks = 0;" + "".join(f"DROP DATABASE {ident(d)};" for d in old), timeout=1800)
+    with tempfile.TemporaryFile() as dump_err, tempfile.TemporaryFile() as load_err:
+        dump = subprocess.Popen(
+            ["docker", "exec", "-e", "MYSQL_PWD", source, "mariadb-dump", "-uroot", "--single-transaction", "--quick",
+             "--skip-lock-tables", "--no-tablespaces", "--hex-blob", "--routines", "--events", "--triggers",
+             "--default-character-set=utf8mb4", "--max-allowed-packet=1G", "--databases", *dbs],
+            stdout=subprocess.PIPE, stderr=dump_err, env=root_env())
+        load_ = subprocess.Popen(_mysql_cmd(cont, "--max-allowed-packet=1G"), stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=load_err, env=root_env())
+        expired = threading.Event()
+
+        def expire():
+            expired.set()
+            dump.kill()
+            load_.kill()
+        timer = threading.Timer(DUMP_TIMEOUT, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            copied, shown = 0, 0
+            with contextlib.suppress(BrokenPipeError):      # the loader died; its error is reported below
+                while True:
+                    chunk = dump.stdout.read(1 << 20)
+                    if not chunk:
+                        break
+                    load_.stdin.write(chunk)
+                    copied += len(chunk)
+                    if time.time() - shown > 2:
+                        shown = time.time()
+                        phase("copying", percent=min(99, copied * 100 // max(size, 1)))
+            dump.stdout.close()
+            with contextlib.suppress(BrokenPipeError):
+                load_.stdin.close()
+            load_code, dump_code = load_.wait(), dump.wait()
+        finally:
+            timer.cancel()
+            for p in (dump, load_):
+                if p.poll() is None:
+                    p.kill()
+        for what, code, err in (("load", load_code, load_err), ("read", dump_code, dump_err)):
+            if code != 0:
+                err.seek(0)
+                why = "it took too long" if expired.is_set() else mysql_error(err.read())
+                raise InstanceError(f"Could not {what} the copy: {why}. The instance has no complete data; refresh it again.")
+
+
+def _clone(source, cont, secret, phase):
+    sql(cont, f"SET GLOBAL clone_valid_donor_list = '{source}:3306';")
     proc = subprocess.Popen(_mysql_cmd(cont), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, env=root_env())
-    proc.stdin.write(f"CLONE INSTANCE FROM '{CLONE_USER}'@'{MIRROR}':3306 IDENTIFIED BY '{secret}';\n".encode())
+    proc.stdin.write(f"CLONE INSTANCE FROM '{CLONE_USER}'@'{source}':3306 IDENTIFIED BY '{secret}';\n".encode())
     proc.stdin.close()
     seen, moved = None, time.time()
     while proc.poll() is None:
@@ -788,9 +969,9 @@ def _clone(cont, secret, phase):
     raise InstanceError(f"MySQL did not come back after the copy — see: docker logs {cont}")
 
 
-def _copy_other_engines(cont, phase):
+def _copy_other_engines(source, cont, phase):
     """CLONE copies InnoDB data only; MyISAM and friends arrive as empty tables."""
-    rows = sql(MIRROR, """
+    rows = sql(source, """
         SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES
         WHERE TABLE_TYPE = 'BASE TABLE' AND ENGINE <> 'InnoDB'
           AND TABLE_SCHEMA NOT IN ('mysql','sys','performance_schema','information_schema')
@@ -802,13 +983,13 @@ def _copy_other_engines(cont, phase):
         by_db.setdefault(db, []).append(table)
     phase(f"copying {len(rows)} non-InnoDB table(s)")
     # my.cnf stops SELECTs after 60s, which would cut a big dump short
-    limit = sql(MIRROR, "SELECT @@GLOBAL.max_execution_time;")[0][0]
+    limit = sql(source, "SELECT @@GLOBAL.max_execution_time;")[0][0]
     try:
-        sql(MIRROR, "SET GLOBAL max_execution_time = 0;")
+        sql(source, "SET GLOBAL max_execution_time = 0;")
         for db, tables in by_db.items():
             for i in range(0, len(tables), 100):
                 dump = subprocess.Popen(
-                    ["docker", "exec", "-e", "MYSQL_PWD", MIRROR, "mysqldump", "-uroot", "--quick",
+                    ["docker", "exec", "-e", "MYSQL_PWD", source, "mysqldump", "-uroot", "--quick",
                      "--skip-lock-tables", "--no-tablespaces", "--set-gtid-purged=OFF", "--hex-blob",
                      "--default-character-set=utf8mb4", "--max-allowed-packet=1G", db, *tables[i:i + 100]],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=root_env())
@@ -825,7 +1006,7 @@ def _copy_other_engines(cont, phase):
                 if load_.returncode != 0:
                     raise InstanceError(f"Could not load non-InnoDB tables of {db}: {mysql_error(load_.stderr)}")
     finally:
-        sql(MIRROR, f"SET GLOBAL max_execution_time = {int(limit)};")
+        sql(source, f"SET GLOBAL max_execution_time = {int(limit)};")
 
 
 # ── Schedule ──────────────────────────────────────────────────────────────────

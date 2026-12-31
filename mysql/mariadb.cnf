@@ -1,0 +1,17 @@
+# Mirrors and instances of MariaDB masters (MySQL ones use my.cnf)
+[mysqld]
+default-time-zone                   = +05:30
+sql-mode = STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+skip-log-bin
+log-bin-trust-function-creators     = 1
+# Production's scheduled events are copied, but must not run here
+event-scheduler                     = OFF
+# Bulk-load speed; instances override the two settings that trade crash safety
+innodb_flush_log_at_trx_commit      = 2
+innodb_doublewrite                  = OFF
+innodb_log_buffer_size              = 64M
+loose-innodb_log_file_size          = 1G
+innodb_io_capacity                  = 2000
+max_allowed_packet                  = 1G
+max_connections                     = 300
+group-concat-max-len                = 4294967295

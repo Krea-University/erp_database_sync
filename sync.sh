@@ -7,6 +7,7 @@
 #    ./sync.sh                 ← SYNC_MODE from .env (default: incremental)
 #    ./sync.sh --incremental   ← copy only tables changed since the last run
 #    ./sync.sh --full          ← re-copy every table
+#    ./sync.sh --master hr …   ← a master added in the UI (normally started by masters.py)
 #
 #  How it works:
 #    1. Fingerprint every remote table (cheap metadata, or CHECKSUM TABLE)
@@ -33,8 +34,58 @@ fi
 source "${SCRIPT_DIR}/env_loader.sh"
 load_env_file "$ENV_FILE"
 
+# ── Which master? ─────────────────────────────────────────────────────────────
+# "default" is PROD_DB_* from .env. masters.py writes what was set in the UI to
+# sync.env. Passwords and certificates are never in there: they come from .env.
+SYNC_MASTER="${SYNC_MASTER:-default}"
+if [[ "${1:-}" == "--master" ]]; then
+  SYNC_MASTER="${2:-}"
+  shift; [[ $# -eq 0 ]] || shift
+fi
+if [[ ! "$SYNC_MASTER" =~ ^[a-z][a-z0-9-]{0,30}$ ]]; then
+  echo "[ERROR] Invalid master name '${SYNC_MASTER}'"
+  exit 1
+fi
+# Exported for the workers, which run this part again
+export SYNC_MASTER SYNC_STATE_ROOT="${SYNC_STATE_ROOT:-${STATE_DIR:-${SCRIPT_DIR}/state}}"
+STATE_DIR="$SYNC_STATE_ROOT"
+MASTER_ENV="${STATE_DIR}/masters/${SYNC_MASTER}/sync.env"
+DB_ENGINE="mysql"
+MIRROR_CONTAINER="mysql_local"
+PASS_VAR="PROD_DB_PASS"
+if [[ "$SYNC_MASTER" != "default" ]]; then
+  if [[ ! -f "$MASTER_ENV" ]]; then
+    echo "[ERROR] No such master: ${SYNC_MASTER}"
+    exit 1
+  fi
+  PASS_VAR="MASTER_$(tr 'a-z-' 'A-Z_' <<< "$SYNC_MASTER")_PASSWORD"
+  # Nothing of the default master may leak into this one, least of all its password
+  PROD_DB_PASS="${!PASS_VAR:-}"
+  for part in CA CERT KEY; do
+    ssl_var="${PASS_VAR%PASSWORD}SSL_${part}"
+    printf -v "PROD_DB_SSL_${part}" '%s' "${!ssl_var:-}"
+  done
+  PROD_DB_HOST=""; PROD_DB_PORT=""; PROD_DB_USER=""; PROD_DB_SSL_MODE=""
+  MIRROR_CONTAINER="erp_mirror_${SYNC_MASTER}"
+  STATE_DIR="${STATE_DIR}/masters/${SYNC_MASTER}"
+  BACKUP_DIR="${BACKUP_DIR:+${BACKUP_DIR}/master_${SYNC_MASTER}}"
+  LOG_DIR="${LOG_DIR:+${LOG_DIR}/master_${SYNC_MASTER}}"
+fi
+[[ ! -f "$MASTER_ENV" ]] || load_env_file "$MASTER_ENV"
+
+# The two engines have different client programs and options
+if [[ "$DB_ENGINE" == "mariadb" ]]; then
+  CLIENT="mariadb"; DUMP="mariadb-dump"; DUMP_OPTS=()
+  MYSQLDUMP_EXTRA_OPTS=""          # written for mysqldump
+  FAST_RESTORE_DISABLE_REDO=0      # MySQL only
+  FRESH_STATS=""
+else
+  CLIENT="mysql"; DUMP="mysqldump"; DUMP_OPTS=(--set-gtid-purged=OFF)
+  # Bypasses MySQL 8's 24h statistics cache (on 5.7 it just errors and --force carries on)
+  FRESH_STATS="SET SESSION information_schema_stats_expiry = 0;"
+fi
+
 SYSTEM_DBS="'information_schema','performance_schema','mysql','sys'"
-STATE_DIR="${STATE_DIR:-${SCRIPT_DIR}/state}"
 PARALLEL="${SYNC_PARALLEL:-4}"
 GZIP_CMD="gzip -1"
 command -v pigz &>/dev/null && GZIP_CMD="pigz -1"
@@ -51,7 +102,20 @@ SSL_DIR_IN_CONTAINER="/tmp/erp_sync_ssl"
 abs_path() { [[ "$1" == /* ]] && echo "$1" || echo "${SCRIPT_DIR}/$1"; }
 
 PROD_SSL_ARGS=()
-if [[ -n "${PROD_DB_SSL_CA:-}${PROD_DB_SSL_CERT:-}${PROD_DB_SSL_KEY:-}" ]]; then
+if [[ "$DB_ENGINE" == "mariadb" ]]; then
+  # MariaDB clients have no --ssl-mode, and newer ones verify certificates by default
+  case "${PROD_DB_SSL_MODE:-}" in
+    DISABLED)     PROD_SSL_ARGS+=(--skip-ssl) ;;
+    REQUIRED)     PROD_SSL_ARGS+=(--ssl --skip-ssl-verify-server-cert) ;;
+    VERIFY_*)     PROD_SSL_ARGS+=(--ssl --ssl-verify-server-cert) ;;
+    *)            PROD_SSL_ARGS+=(--skip-ssl-verify-server-cert) ;;
+  esac
+  if [[ "${PROD_DB_SSL_MODE:-}" != "DISABLED" ]]; then
+    [[ -n "${PROD_DB_SSL_CA:-}" ]]   && PROD_SSL_ARGS+=("--ssl-ca=${SSL_DIR_IN_CONTAINER}/server-ca.pem")
+    [[ -n "${PROD_DB_SSL_CERT:-}" ]] && PROD_SSL_ARGS+=("--ssl-cert=${SSL_DIR_IN_CONTAINER}/client-cert.pem")
+    [[ -n "${PROD_DB_SSL_KEY:-}" ]]  && PROD_SSL_ARGS+=("--ssl-key=${SSL_DIR_IN_CONTAINER}/client-key.pem")
+  fi
+elif [[ -n "${PROD_DB_SSL_CA:-}${PROD_DB_SSL_CERT:-}${PROD_DB_SSL_KEY:-}" ]]; then
   # VERIFY_CA, not VERIFY_IDENTITY: Cloud SQL's server cert CN is
   # "project:instance", which never matches a host IP.
   PROD_SSL_ARGS+=("--ssl-mode=${PROD_DB_SSL_MODE:-VERIFY_CA}")
@@ -90,7 +154,7 @@ copy_prod_ssl() {
 # Passwords travel via MYSQL_PWD (docker exec -e NAME copies it from our env),
 # so they never show up in `ps` output on the host.
 remote_sql() {
-  MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" mysql \
+  MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" "$CLIENT" \
     --host="$PROD_DB_HOST" --port="$PROD_DB_PORT" --user="$PROD_DB_USER" \
     "${PROD_SSL_ARGS[@]}" \
     --batch --skip-column-names --default-character-set=utf8mb4 "$@"
@@ -98,21 +162,21 @@ remote_sql() {
 
 remote_dump() {
   # shellcheck disable=SC2086
-  MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" mysqldump \
+  MYSQL_PWD="$PROD_DB_PASS" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" "$DUMP" \
     --host="$PROD_DB_HOST" --port="$PROD_DB_PORT" --user="$PROD_DB_USER" \
     "${PROD_SSL_ARGS[@]}" \
     --single-transaction --quick --skip-lock-tables --no-tablespaces \
-    --set-gtid-purged=OFF --hex-blob --default-character-set=utf8mb4 \
+    ${DUMP_OPTS[@]+"${DUMP_OPTS[@]}"} --hex-blob --default-character-set=utf8mb4 \
     --max-allowed-packet=1G ${MYSQLDUMP_EXTRA_OPTS:-} "$@"
 }
 
 local_query() {   # no stdin — safe inside loops
-  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" mysql \
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" docker exec -e MYSQL_PWD "$MYSQL_CONTAINER" "$CLIENT" \
     -uroot --batch --skip-column-names --default-character-set=utf8mb4 "$@"
 }
 
 local_load() {    # reads SQL from stdin
-  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" docker exec -i -e MYSQL_PWD "$MYSQL_CONTAINER" mysql \
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" docker exec -i -e MYSQL_PWD "$MYSQL_CONTAINER" "$CLIENT" \
     -uroot --default-character-set=utf8mb4 --max-allowed-packet=1G "$@"
 }
 
@@ -169,7 +233,7 @@ sync_table() {
   else
     local detail_file="$errf"
     [[ "$status" == "FAIL_RESTORE" ]] && detail_file="$restore_err"
-    log "[ERROR] ${db}.${tbl}: ${status} — $(grep -v '^mysqldump: \[Warning\]' "$detail_file" | head -c 600 | tr '\n' ' ')"
+    log "[ERROR] ${db}.${tbl}: ${status} — $(grep -v '\[Warning\]' "$detail_file" | head -c 600 | tr '\n' ' ')"
     if [[ "$status" == "FAIL_DUMP" ]] && grep -q 'Error 3024:' "$errf"; then
       log "[ERROR] ${db}.${tbl}: production interrupted the dump; review its max_execution_time or configure this table as schema-only."
     elif [[ "$status" == "FAIL_RESTORE" ]] && grep -q '^ERROR 1054 ' "$restore_err"; then
@@ -195,7 +259,14 @@ install_cron() {
   # cron's default PATH (/usr/bin:/bin) misses docker in /usr/local/bin or /snap/bin
   local cron_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
   local line="${expr} /usr/bin/env PATH=${cron_path} SYNC_TRIGGER=cron bash ${SELF} >> ${cron_log} 2>&1"
-  ( crontab -l 2>/dev/null | grep -Ev "# erp_database_sync|sync\.sh" || true
+  # Remove only our own entry: the marker with the line below it, and lines that run
+  # this very script. Other jobs may also be called something like "rsync.sh".
+  ( crontab -l 2>/dev/null | SELF="$SELF" awk '
+      /# erp_database_sync/ { after_marker = 1; next }
+      after_marker && /sync\.sh/ { after_marker = 0; next }
+      { after_marker = 0 }
+      index($0 " ", " " ENVIRON["SELF"] " ") { next }
+      { print }' || true
     echo "# erp_database_sync"
     echo "$line"
   ) | crontab -
@@ -215,7 +286,11 @@ case "${1:-}" in
 esac
 
 # ── Validate required variables ───────────────────────────────────────────────
-for var in PROD_DB_HOST PROD_DB_PORT PROD_DB_USER PROD_DB_PASS \
+if [[ -z "${PROD_DB_PASS:-}" ]]; then
+  echo "[ERROR] \$${PASS_VAR} is not set in .env"
+  exit 1
+fi
+for var in PROD_DB_HOST PROD_DB_PORT PROD_DB_USER \
            MYSQL_ROOT_PASSWORD BACKUP_DIR LOG_DIR; do
   if [[ -z "${!var:-}" ]]; then
     echo "[ERROR] \$$var is not set in .env"
@@ -238,9 +313,13 @@ touch "$FP_FILE"
 MODE="${MODE_ARG:-${SYNC_MODE:-incremental}}"
 MODE_REASON="${MODE_ARG:+requested}"
 MODE_REASON="${MODE_REASON:-default}"
+if [[ -n "${FULL_SYNC_HOUR:-}" && ! "$FULL_SYNC_HOUR" =~ ^[0-9]{1,2}$ ]]; then
+  echo "[ERROR] FULL_SYNC_HOUR must be an hour from 0 to 23, or empty (got '${FULL_SYNC_HOUR}')"
+  exit 1
+fi
 if [[ -z "$MODE_ARG" && "$MODE" == "incremental" && -n "${FULL_SYNC_HOUR:-}" ]]; then
   last_full_day=$(cat "${STATE_DIR}/last_full_date" 2>/dev/null || true)
-  if [[ "$last_full_day" != "$(date +%F)" && "$(date +%-H)" -ge "$FULL_SYNC_HOUR" ]]; then
+  if [[ "$last_full_day" != "$(date +%F)" && "$(date +%-H)" -ge "$((10#$FULL_SYNC_HOUR))" ]]; then
     MODE="full"
     MODE_REASON="daily full sync (FULL_SYNC_HOUR=${FULL_SYNC_HOUR})"
   fi
@@ -270,7 +349,8 @@ CANCELLED=0
 REDO_DISABLED=0
 : > "$RESULTS_FILE"
 touch "${WORK}/objects_done.tsv" "${WORK}/skipped.tsv" "${WORK}/remote_all.tsv" "${WORK}/remote_tables.tsv"
-mkdir -p "$RUN_DIR"
+# The dumps hold production data: nobody else on this server may read them
+mkdir -p -m 700 "$RUN_DIR"
 export RUN_DIR RESULTS_FILE LOG_FILE
 
 write_state() {   # $1 = phase
@@ -290,16 +370,16 @@ prune() {
     local before; before=$(du -sh "$BACKUP_DIR" 2>/dev/null | cut -f1)
     find "$BACKUP_DIR" -maxdepth 1 \( -name 'run_*' -o -name 'dump_all_*.sql.gz' \) \
       -mtime "+${keep_days}" -exec rm -rf {} + 2>/dev/null || true
-    ls -dt "$BACKUP_DIR"/run_* 2>/dev/null | tail -n "+$((keep_count + 1))" | xargs -r rm -rf
+    ls -dt "$BACKUP_DIR"/run_* 2>/dev/null | tail -n "+$((keep_count + 1))" | xargs -d '\n' -r rm -rf
     # Legacy single-file dumps from the old sync.sh are superseded by run_* dirs
-    ls -t "$BACKUP_DIR"/dump_all_*.sql.gz 2>/dev/null | tail -n "+$((keep_count + 1))" | xargs -r rm -f
+    ls -t "$BACKUP_DIR"/dump_all_*.sql.gz 2>/dev/null | tail -n "+$((keep_count + 1))" | xargs -d '\n' -r rm -f
     local after; after=$(du -sh "$BACKUP_DIR" 2>/dev/null | cut -f1)
     log "Backup dir: ${before} → ${after}  (keep ${keep_count} run(s) / ${keep_days}d)"
   fi
 
   if [[ -d "$LOG_DIR" ]]; then
     ls -t "$LOG_DIR"/sync_*.log "$LOG_DIR"/manual_sync_*.log 2>/dev/null \
-      | tail -n "+$((log_keep + 1))" | xargs -r rm -f
+      | tail -n "+$((log_keep + 1))" | xargs -d '\n' -r rm -f
   fi
 
   # Dangling images only. Never `docker container prune` here — it would delete
@@ -321,6 +401,12 @@ finish() {
   local ok failed skipped bytes
   ok=$(grep -c '^OK' "$RESULTS_FILE" 2>/dev/null || true)
   failed=$(grep -c '^FAIL' "$RESULTS_FILE" 2>/dev/null || true)
+  # A worker that died (disk full, killed) leaves no result line. Its table may be
+  # half loaded, so it has to count as failed.
+  if [[ "$REACHED_COPY" == "1" && "$CANCELLED" == "0" && $((ok + failed)) -lt "$JOB_TOTAL" ]]; then
+    log "[ERROR] $((JOB_TOTAL - ok - failed)) table(s) ended without a result (disk full or worker killed?) — counted as failed."
+    failed=$((JOB_TOTAL - ok))
+  fi
   skipped=$(wc -l < "${WORK}/skipped.tsv" 2>/dev/null || echo 0)
   bytes=$(awk -F'\t' '{s+=$5} END {printf "%d", s}' "$RESULTS_FILE" 2>/dev/null)
 
@@ -350,7 +436,9 @@ finish() {
       }' "$RESULTS_FILE" "${WORK}/remote_all.tsv" "${WORK}/objects_done.tsv" "$FP_FILE" \
       > "${FP_FILE}.tmp" && mv -f "${FP_FILE}.tmp" "$FP_FILE"
 
-    if [[ "$status" == "success" && ( "$MODE" == "full" || "$FIRST_RUN" == "1" ) ]]; then
+    # "partial" counts too: failed tables lost their fingerprint, so the next incremental
+    # run retries just those. Otherwise one bad table makes every run today a full sync.
+    if [[ ( "$status" == "success" || "$status" == "partial" ) && ( "$MODE" == "full" || "$FIRST_RUN" == "1" ) ]]; then
       date +%F > "${STATE_DIR}/last_full_date"
     fi
 
@@ -359,13 +447,16 @@ finish() {
 
   local end_epoch; end_epoch=$(date +%s)
   local duration=$((end_epoch - START_EPOCH))
+  local recorded=1
   printf '{"started":"%s","finished":"%s","duration_s":%d,"mode":"%s","reason":"%s","trigger":"%s","status":"%s","tables_total":%d,"tables_synced":%d,"tables_failed":%d,"tables_skipped":%d,"tables_dropped":%d,"objects_failed":%d,"dump_bytes":%d,"log":"%s"}\n' \
     "$START_ISO" "$(date '+%Y-%m-%d %H:%M:%S')" "$duration" "$MODE" "$MODE_REASON" "$TRIGGER" "$status" \
     "$JOB_TOTAL" "$ok" "$failed" "$skipped" "$DROPPED" "$OBJ_FAILED" "${bytes:-0}" "$(basename "$LOG_FILE")" \
-    >> "${STATE_DIR}/history.jsonl"
+    >> "${STATE_DIR}/history.jsonl" || recorded=0
   tail -n 500 "${STATE_DIR}/history.jsonl" > "${STATE_DIR}/history.tmp" \
     && mv -f "${STATE_DIR}/history.tmp" "${STATE_DIR}/history.jsonl"
-  rm -f "${STATE_DIR}/current.json"
+  # Without a history record, a left-over current.json is what tells instances.py that
+  # the mirror may be incomplete
+  [[ "$recorded" == "1" ]] && rm -f "${STATE_DIR}/current.json"
 
   prune
   rm -rf "$WORK"
@@ -379,10 +470,10 @@ finish() {
 # Per-database summary for the dashboard (remote size vs local size)
 write_db_stats() {
   local_query -e "
-    SET SESSION information_schema_stats_expiry = 0;
+    ${FRESH_STATS}
     SELECT TABLE_SCHEMA, SUM(IFNULL(DATA_LENGTH,0) + IFNULL(INDEX_LENGTH,0))
     FROM information_schema.TABLES
-    WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN (${SYSTEM_DBS})
+    WHERE TABLE_TYPE <> 'VIEW' AND TABLE_SCHEMA NOT IN (${SYSTEM_DBS})
     GROUP BY TABLE_SCHEMA;" > "${WORK}/local_sizes.tsv" 2>>"$LOG_FILE"
 
   awk -F'\t' -v gen="$(date '+%Y-%m-%d %H:%M:%S')" '
@@ -408,7 +499,8 @@ trap 'CANCELLED=1; log "[WARN] Sync cancelled."; exit 143' TERM INT
 write_state "starting"
 log "========== ERP DB Sync Started (${MODE^^}) =========="
 log "Source  : ${PROD_DB_USER}@${PROD_DB_HOST}:${PROD_DB_PORT}"
-log "Target  : local Docker mysql_local"
+log "Master  : ${SYNC_MASTER} (${DB_ENGINE})"
+log "Target  : local Docker ${MIRROR_CONTAINER}"
 log "Mode    : ${MODE}  (${MODE_REASON}, trigger: ${TRIGGER})"
 log "Workers : ${PARALLEL} parallel  ·  change detection: ${SYNC_CHANGE_DETECT:-stats}"
 
@@ -421,26 +513,34 @@ if ! docker info &>/dev/null; then
   log "[ERROR] Cannot talk to Docker as user '$(id -un)'. Is Docker running? Is the user in the 'docker' group?"
   exit 1
 fi
-MYSQL_CONTAINER=$(docker ps --filter "name=^mysql_local$" --format "{{.Names}}" | head -1)
+MYSQL_CONTAINER=$(docker ps --filter "name=^${MIRROR_CONTAINER}$" --format "{{.Names}}" | head -1)
 if [[ -z "$MYSQL_CONTAINER" ]]; then
-  log "[ERROR] Container 'mysql_local' is not running. Run: docker compose up -d"
+  log "[ERROR] Container '${MIRROR_CONTAINER}' is not running.$([[ "$SYNC_MASTER" == default ]] && echo ' Run: docker compose up -d')"
   exit 1
 fi
 export MYSQL_CONTAINER
 copy_prod_ssl
 if [[ ${#PROD_SSL_ARGS[@]} -gt 0 ]]; then
-  log "SSL     : ${PROD_SSL_ARGS[0]#--ssl-mode=} (certs from ${PROD_DB_SSL_CA:+CA }${PROD_DB_SSL_CERT:+cert }${PROD_DB_SSL_KEY:+key})"
+  log "SSL     : ${PROD_DB_SSL_MODE:-default} (certs from ${PROD_DB_SSL_CA:+CA }${PROD_DB_SSL_CERT:+cert }${PROD_DB_SSL_KEY:+key})"
+fi
+
+# MariaDB clients can fall back to plain text, so check instead of trusting the option
+if [[ "$DB_ENGINE" == "mariadb" && "${PROD_DB_SSL_MODE:-}" =~ ^(REQUIRED|VERIFY_) ]]; then
+  if [[ -z "$(remote_sql -e "SHOW SESSION STATUS LIKE 'Ssl_cipher';" 2>>"$LOG_FILE" | cut -f2)" ]]; then
+    log "[ERROR] Could not open an encrypted connection to production (SSL mode ${PROD_DB_SSL_MODE})."
+    exit 1
+  fi
 fi
 
 # ── 1. Remote metadata ────────────────────────────────────────────────────────
 write_state "scanning"
 log "Scanning remote tables …"
 
-# information_schema_stats_expiry=0 bypasses MySQL 8's 24h statistics cache
-# (on MySQL 5.7 that SET just errors and --force carries on).
+# MariaDB has two more kinds of table, which are copied like any other
+TABLE_KIND="IF(TABLE_TYPE IN ('SYSTEM VERSIONED','SEQUENCE'), 'BASE TABLE', TABLE_TYPE)"
 remote_sql --force -e "
-  SET SESSION information_schema_stats_expiry = 0;
-  SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE,
+  ${FRESH_STATS}
+  SELECT TABLE_SCHEMA, TABLE_NAME, ${TABLE_KIND},
          IFNULL(DATA_LENGTH,0) + IFNULL(INDEX_LENGTH,0),
          CONCAT_WS('|', IFNULL(CREATE_TIME,'-'), IFNULL(UPDATE_TIME,'-'), IFNULL(TABLE_ROWS,'-'),
                         IFNULL(DATA_LENGTH,'-'), IFNULL(AUTO_INCREMENT,'-'))
@@ -494,10 +594,16 @@ if [[ "${SYNC_CHANGE_DETECT:-stats}" == "checksum" ]]; then
       >> "${WORK}/checksums.tsv" || true
   done
   awk -F'\t' -v OFS='\t' '
-    FILENAME == ARGV[1] { ck[$1 FS $2] = $3; next }
-    $3 == "BASE TABLE" { split($5, p, "|"); $5 = p[1] "|ck:" ck[$1 FS $2] }
+    FILENAME == ARGV[1] { if ($3 != "" && $3 != "NULL") ck[$1 FS $2] = $3; next }
+    $3 == "BASE TABLE" && (($1 FS $2) in ck) { split($5, p, "|"); $5 = p[1] "|ck:" ck[$1 FS $2] }
     { print }' "${WORK}/checksums.tsv" "${WORK}/remote_tables.tsv" > "${WORK}/remote_tables.tmp"
   mv -f "${WORK}/remote_tables.tmp" "${WORK}/remote_tables.tsv"
+  # Tables without a checksum keep their metadata fingerprint, so changes are still noticed
+  no_checksum=$(awk -F'\t' '
+    $3 == "BASE TABLE" && $5 !~ /\|ck:/ &&
+    !(ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] != "" && ($1 "." $2) ~ ("^(" ENVIRON["SYNC_SCHEMA_ONLY_TABLES"] ")$")) { n++ }
+    END { print n + 0 }' "${WORK}/remote_tables.tsv")
+  [[ "$no_checksum" == "0" ]] || log "[WARN] No checksum for ${no_checksum} table(s) — using metadata (stats) for them."
 fi
 
 # Schema-only tables use a schema fingerprint, not a data fingerprint, so
@@ -508,7 +614,7 @@ while IFS=$'\t' read -r db tbl type _; do
   db_quoted="${db//\`/\`\`}"
   tbl_quoted="${tbl//\`/\`\`}"
   schema_fp=$(remote_sql -e "SHOW CREATE TABLE \`${db_quoted}\`.\`${tbl_quoted}\`;" 2>>"$LOG_FILE" \
-    | sed -E 's/AUTO_INCREMENT=[0-9]+/AUTO_INCREMENT=/' | sha256sum | cut -d' ' -f1)
+    | sed -E 's/AUTO_INCREMENT=[0-9]+/AUTO_INCREMENT=/' | sha256sum | cut -d' ' -f1) || schema_fp=""
   if [[ -z "$schema_fp" ]]; then
     log "[ERROR] Could not fingerprint schema for ${db}.${tbl}"
     exit 1
@@ -539,7 +645,7 @@ remote_sql --force -e "
 
 # ── 2. Local state ────────────────────────────────────────────────────────────
 local_query -e "
-  SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES
+  SELECT TABLE_SCHEMA, TABLE_NAME, ${TABLE_KIND} FROM information_schema.TABLES
   WHERE TABLE_SCHEMA NOT IN (${SYSTEM_DBS});" > "${WORK}/local_tables.tsv" 2>>"$LOG_FILE"
 
 # Create any database that is missing locally (with the remote charset)
@@ -635,6 +741,38 @@ if [[ "${#OBJ_DBS[@]}" -gt 0 ]]; then
       log "[ERROR] ${db}: failed to refresh views/routines/events (see log above)"
     fi
   done
+fi
+
+# Drop routines / events that were deleted on production (the dump only adds or replaces)
+if [[ "${SYNC_DROP_MISSING:-1}" == "1" ]]; then
+  PROGRAMS_SQL="
+    SELECT ROUTINE_SCHEMA, ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES
+    WHERE ROUTINE_SCHEMA NOT IN (${SYSTEM_DBS});
+    SELECT EVENT_SCHEMA, 'EVENT', EVENT_NAME FROM information_schema.EVENTS
+    WHERE EVENT_SCHEMA NOT IN (${SYSTEM_DBS});"
+  if remote_sql -e "$PROGRAMS_SQL" > "${WORK}/remote_programs.tsv" 2>>"$LOG_FILE" \
+     && local_query -e "$PROGRAMS_SQL" > "${WORK}/local_programs.tsv" 2>>"$LOG_FILE"; then
+    # If production lists none at all of a kind, a lost privilege is the likelier
+    # reason, so nothing of that kind is dropped.
+    awk -F'\t' '
+      function kind(t) { return t == "EVENT" ? "EVENT" : "ROUTINE" }
+      FILENAME == ARGV[1] { db[$1] = 1; next }
+      FILENAME == ARGV[2] { remote[$1 FS $2 FS tolower($3)] = 1; seen[kind($2)] = 1; next }
+      ($1 in db) && (kind($2) in seen) && !(($1 FS $2 FS tolower($3)) in remote) {
+        gsub(/`/, "``", $1); gsub(/`/, "``", $3)
+        printf "DROP %s IF EXISTS `%s`.`%s`;\n", $2, $1, $3
+      }' "${WORK}/schemas.tsv" "${WORK}/remote_programs.tsv" "${WORK}/local_programs.tsv" > "${WORK}/program_drops.sql"
+    PROGRAM_DROPS=$(wc -l < "${WORK}/program_drops.sql")
+    if [[ "$PROGRAM_DROPS" -gt "${SYNC_DROP_MAX:-100}" ]]; then
+      log "[WARN] ${PROGRAM_DROPS} local routines/events missing on production (> SYNC_DROP_MAX=${SYNC_DROP_MAX:-100}) — skipping drops for safety."
+    elif [[ "$PROGRAM_DROPS" -gt 0 ]]; then
+      log "Dropping ${PROGRAM_DROPS} local routine(s)/event(s) no longer on production:"
+      sed 's/^/  · /' "${WORK}/program_drops.sql" | tee -a "$LOG_FILE"
+      local_load < "${WORK}/program_drops.sql" 2>>"$LOG_FILE" || log "[WARN] Some routines/events could not be dropped (see log)."
+    fi
+  else
+    log "[WARN] Could not compare routines/events with production — none dropped."
+  fi
 fi
 
 write_state "finishing"
