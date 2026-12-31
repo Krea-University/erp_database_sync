@@ -440,7 +440,13 @@ Good to know:
 - **Disk:** every instance is a full copy, so plan for the mirror's size × (instances + 1).
 - **Memory:** the *Memory* setting is the InnoDB buffer pool; expect roughly 300 MB more per instance.
 - **Logins:** accounts copied from the mirror (including `root` over the network and
-  `MYSQL_USERS_JSON`) are locked in instances. Only the instance's own MySQL user can connect.
+  `MYSQL_USERS_JSON`) are locked in instances. Only the instance's own MySQL user, and users it creates, can connect.
+- **Rights (MySQL):** the instance's user works like root in that instance: every table, new databases, new users and
+  grants. It cannot read the `mysql` system tables, change `root` or the copied logins, use roles, or change global
+  settings, because refreshes depend on `root`. For MariaDB see *Masters* above.
+- **Refresh also removes MySQL users created inside the instance.**
+- **Instances from an older version** get these rights at their next refresh, or without losing data when you click
+  **Password** and set a password (it may be the current one).
 - **Sync and refresh take turns.** A cron sync that starts during a refresh is skipped until its next run,
   so schedule refreshes a while after a sync, not at the same minute.
 - The port is closed while a refresh runs. If it fails after copying has begun, the port stays closed

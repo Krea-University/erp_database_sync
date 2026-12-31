@@ -179,7 +179,7 @@ async function load() {
   const html = data.instances.map(card).join('') || `<div class="empty">${data.admin
     ? 'No instances yet. Create one for each team or person who needs a private copy.' : 'No instance is assigned to you. Ask your administrator.'}</div>`;
   // Redraw only on change, so keyboard focus survives the polling
-  const users = data.admin ? data.users.map(userRow).join('') || '<div class="empty">No users yet. Users can manage only the instances you assign to them.</div>' : '';
+  const users = data.admin ? data.users.map(userRow).join('') || '<div class="empty">No users yet. Users sign in to this page and manage only the instances you assign to them.</div>' : '';
   const masters = data.admin ? data.masters.map(masterRow).join('') : '';
   if (html + masters + users !== drawn) {
     $('list').innerHTML = html; $('masters').innerHTML = masters; $('users').innerHTML = users; drawn = html + masters + users;
@@ -299,7 +299,7 @@ const acts = {
         `<option value="${x(m.name)}">${x(m.label || m.name)} (${ENGINE[m.engine]})</option>`).join('')}</select></label>
       <label>Port<input name="port" type="number" min="1024" max="65535" required value="${port ?? ''}"></label>
       <label>Memory <span class="hint">for example 512M or 2G</span><input name="memory" required value="512M" pattern="[1-9][0-9]*[MG]"></label>
-      <label>Database user <span class="hint">empty = same as the name</span><input name="dbuser" pattern="[A-Za-z0-9_]{1,32}" autocomplete="off"></label>
+      <label>Database user <span class="hint">full rights in this instance; empty = same as the name</span><input name="dbuser" pattern="[A-Za-z0-9_]{1,32}" autocomplete="off"></label>
       <label>Database password <span class="hint">empty = generate one</span><input name="dbpass" type="password" minlength="8" autocomplete="new-password"></label>
       ${schedFields({})}`, 'Create', async f => {
       const r = await api('POST', '/api/instances', { name: f.iname.value, master: f.master.value, label: f.label.value, port: +f.port.value,
@@ -324,7 +324,7 @@ const acts = {
     wireSched(i.schedule);
   },
   password(i) {
-    dialog(`New database password for ${i.db_user}`, `<p>The current password stops working for new connections.</p>
+    dialog(`New database password for ${i.db_user}`, `<p>The current password stops working for new connections.${i.engine === 'mysql' ? ' This user has full rights in the instance.' : ''}</p>
       <label>Password <span class="hint">empty = generate one</span><input name="pw" type="password" minlength="8" autocomplete="new-password"></label>`,
       'Change password', async f => {
         const r = await api('POST', `/api/instances/${i.name}/password`, { password: f.pw.value });

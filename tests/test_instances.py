@@ -132,6 +132,34 @@ class Validation(Base):
         self.assertEqual(core.password_hash("password"), "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19")
 
 
+class Rights(Base):
+    def password(self, create_user_priv):
+        ran = []
+
+        def sql(cont, text, timeout=60):
+            ran.append(text)
+            return ([[create_user_priv]] if "Create_user_priv" in text
+                    else [["copied", "%"]] if text.startswith("SELECT user, host") else [])
+        with mock.patch.object(core, "sql", sql):
+            core.set_password("alpha", "long-enough")
+        return ran[-1]
+
+    def test_password_change_upgrades_an_old_instance(self):
+        out = self.password("N")
+        self.assertIn("GRANT SYSTEM_USER ON *.* TO 'copied'@'%'", out)
+        self.assertIn("CREATE USER", out)
+        self.assertTrue(out.endswith("ON mysql.* FROM 'alpha'@'%';"))
+
+    def test_upgrade_never_touches_accounts_of_a_current_instance(self):
+        # Otherwise a user could lock an account of theirs and have it given SYSTEM_USER
+        self.assertNotIn("GRANT", self.password("Y"))
+
+    def test_ways_to_the_real_root_are_not_granted(self):
+        rights = " ".join(core._root_rights("alpha"))
+        for p in ("SYSTEM_USER", "SUPER", "ROLE_ADMIN", "SYSTEM_VARIABLES_ADMIN", "FILE", "SHUTDOWN", " ALL "):
+            self.assertNotIn(p, rights)
+
+
 class Schedule(Base):
     def due(self, schedule, now, **changes):
         core.update("alpha", schedule=schedule, last_auto=None, **changes)

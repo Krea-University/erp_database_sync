@@ -60,6 +60,11 @@ RESERVED_DB_USERS = {"root", "mysql", CLONE_USER}
 SCHEMA_PRIVS = ("SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, "
                 "CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, "
                 "CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER")
+# MySQL: with these the instance user works like root (new users, grants, any DEFINER).
+# Left out, because each is a way to the real root account, which refreshes depend on:
+# SYSTEM_USER, SUPER, ROLE_ADMIN, SYSTEM_VARIABLES_ADMIN, FILE, SHUTDOWN.
+SERVER_PRIVS  = "PROCESS, SHOW DATABASES, RELOAD, CREATE USER, REPLICATION CLIENT"
+DYNAMIC_PRIVS = "SET_USER_ID, CONNECTION_ADMIN, SESSION_VARIABLES_ADMIN, SHOW_ROUTINE"
 
 
 class InstanceError(Exception):
@@ -554,10 +559,29 @@ def apply_account(cont, inst):
         if u.startswith("mysql.") or (u, h) in (("root", "localhost"), (user, "%"), (CLONE_USER, "%")):
             continue
         out.append(f"ALTER USER {q(u)}@{q(h)} ACCOUNT LOCK;")
-    out += [f"CREATE USER {q(user)}@'%' {identified('mysql', inst['db_hash'])};",
-            f"GRANT {SCHEMA_PRIVS}, PROCESS, SHOW DATABASES ON *.* TO {q(user)}@'%';",
-            f"REVOKE {SCHEMA_PRIVS} ON mysql.* FROM {q(user)}@'%';"]
+        out.append(_protect(u, h))
+    out += [f"CREATE USER {q(user)}@'%' {identified('mysql', inst['db_hash'])};", *_root_rights(user)]
     sql(cont, "\n".join(out))
+
+
+def _protect(user, host):
+    """Only accounts with SYSTEM_USER can change, or act as, an account that has it."""
+    return f"GRANT SYSTEM_USER ON *.* TO {q(user)}@{q(host)};"
+
+
+def _root_rights(user):
+    return [f"GRANT {SCHEMA_PRIVS}, {SERVER_PRIVS} ON *.* TO {q(user)}@'%' WITH GRANT OPTION;",
+            f"GRANT {DYNAMIC_PRIVS} ON *.* TO {q(user)}@'%' WITH GRANT OPTION;",
+            # MySQL applies this to every user they create, too
+            f"REVOKE {SCHEMA_PRIVS} ON mysql.* FROM {q(user)}@'%';"]
+
+
+def _upgrade_rights(cont, user):
+    """Statements that give an instance from an older version today's rights, keeping its data."""
+    if sql(cont, f"SELECT Create_user_priv FROM mysql.user WHERE user = {q(user)} AND host = '%';") != [["N"]]:
+        return []                # already has them; locked accounts may now be the user's own
+    copied = sql(cont, "SELECT user, host FROM mysql.user WHERE account_locked = 'Y' AND user NOT LIKE 'mysql.%';")
+    return [_protect(u, h) for u, h in copied] + _root_rights(user)
 
 
 def _apply_account_mariadb(cont, user, hashed):
@@ -605,9 +629,11 @@ def set_password(name, password=""):
     with operation(name):
         if not is_running(name):
             raise InstanceError("Enable the instance first", 409)
-        hashed = password_hash(password)
-        sql(container(name), f"ALTER USER {q(inst['db_user'])}@'%' "
-                             f"{identified(engine_of(master_of(inst)), hashed)};")
+        hashed, engine = password_hash(password), engine_of(master_of(inst))
+        out = [f"ALTER USER {q(inst['db_user'])}@'%' {identified(engine, hashed)};"]
+        if engine == "mysql":
+            out += _upgrade_rights(container(name), inst["db_user"])
+        sql(container(name), "\n".join(out))
         update(name, db_hash=hashed)
     return password
 
